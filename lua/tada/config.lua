@@ -14,6 +14,26 @@ config.initConfig = function(opts)
 	-- Inbox file for quick capture
 	config.config.inboxFile = opts.inboxFile or "~/Documents/tada/inbox.md"
 
+	-- External per-task log file location. Each task's logs live in
+	-- <taskLogsDir>/<id>-<slug>.md, referenced from source files via wikilink
+	-- in the ::: Tada Logs section: ^<id>: [[<id>-<slug>]]
+	-- Default: tada_tasklogs/ inside the dir of agendaFiles[1] (or its parent
+	-- if agendaFiles[1] is a file itself).
+	if opts.taskLogsDir then
+		config.config.taskLogsDir = opts.taskLogsDir
+	else
+		local firstAgenda = config.config.agendaFiles[1] or "~/Documents/tada"
+		local expanded = vim.fn.expand(firstAgenda)
+		local stat = vim.loop.fs_stat(expanded)
+		local baseDir
+		if stat and stat.type == "directory" then
+			baseDir = firstAgenda
+		else
+			baseDir = vim.fn.fnamemodify(firstAgenda, ":h")
+		end
+		config.config.taskLogsDir = baseDir .. "/tada_tasklogs"
+	end
+
 	-- Calendar events file (calendar.txt format)
 	config.config.calendarFile = opts.calendarFile or nil
 

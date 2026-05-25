@@ -9,6 +9,35 @@ local h = require("tests.helpers")
 local parser = require("tada.parser")
 local common = require("tada.common")
 local tasklog = require("tada.tasklog")
+local config = require("tada.config")
+
+-- Helper: set up an isolated taskLogsDir for a test.
+-- Returns the dir path and a cleanup function.
+local function setupLogsDir(srcPath)
+	local logsDir = vim.fn.tempname()
+	vim.fn.mkdir(logsDir, "p")
+	config.initConfig({ agendaFiles = { srcPath }, taskLogsDir = logsDir })
+	return logsDir, function()
+		for _, f in ipairs(vim.fn.glob(logsDir .. "/*", false, true)) do
+			vim.fn.delete(f)
+		end
+		vim.fn.delete(logsDir, "d")
+	end
+end
+
+-- Helper: find the single external log file for a task ID under a logsDir.
+-- Returns nil if zero or more than one match.
+local function findExternalLogFile(logsDir, taskId)
+	local matches = vim.fn.glob(logsDir .. "/" .. taskId .. "-*.md", false, true)
+	if #matches == 0 then
+		-- Try id-only filename (no slug)
+		matches = vim.fn.glob(logsDir .. "/" .. taskId .. ".md", false, true)
+	end
+	if #matches ~= 1 then
+		return nil
+	end
+	return matches[1]
+end
 
 -- ============================================================
 h.describe("@ann done: date increment logic")
@@ -124,27 +153,20 @@ h.describe("@ann done: full file write flow")
 -- ============================================================
 
 h.test("increments @ann date in file and adds log", function()
-	-- Create a temp file simulating a task file
+	-- Source file has task only; external log file format puts log content
+	-- in <taskLogsDir>/<id>-<slug>.md, with wikilink in source ::: Tada Logs.
 	local fileContent = table.concat({
 		"# Milestones",
 		"",
 		"- [ ] Cervinia, Italy Snowboarding - 2009-02-22 @ann(2026-02-22 +1y -14d) ^a3f7b2",
-		"",
-		"---",
-		"",
-		"::: Tada Logs",
-		"",
-		"[a3f7b2]:",
-		":2026-02-14 08:06:",
-		"State: DONE | Cervinia, Italy Snowboarding - 2009-02-22 | 17th anniversary",
 	}, "\n") .. "\n"
 
 	local path = h.create_temp_file(fileContent)
+	local logsDir, cleanupLogs = setupLogsDir(path)
 
 	-- Read the file
 	local fileLines = common.readFileLines(path)
 	h.assert_not_nil(fileLines)
-	h.assert_eq(#fileLines, 11)
 
 	-- Get the task line (line 3)
 	local line = fileLines[3]
@@ -175,20 +197,28 @@ h.test("increments @ann date in file and adds log", function()
 	fileLines[3] = newLine
 	h.assert_true(common.writeFileLines(path, fileLines))
 
-	-- Add log entry with task text included
+	-- Add log entry — writes to external file + adds wikilink to source
 	local taskId = "a3f7b2"
 	local logMsg = "State: DONE | Cervinia, Italy Snowboarding - 2009-02-22 | 17th anniversary"
 	h.assert_true(tasklog.addLogEntry(path, taskId, "done", "2026-02-14", logMsg))
 
-	-- Verify the file
+	-- Source file: task line updated; ::: Tada Logs section with wikilink
 	local result = h.read_file(path)
 	h.assert_contains(result, "@ann(2027-02-22 +1y -14d)")
-	h.assert_contains(result, "Cervinia, Italy Snowboarding - 2009-02-22 | 17th anniversary")
-	-- Should have TWO log entries now (original + new)
-	local _, count = result:gsub("Cervinia, Italy Snowboarding", "")
-	h.assert_eq(count, 3, "Should have task text in line + two log entries")
+	h.assert_contains(result, "::: Tada Logs")
+	h.assert_contains(result, "^a3f7b2: [[")
+
+	-- External log file: contains the log entry
+	local externalPath = findExternalLogFile(logsDir, taskId)
+	h.assert_not_nil(externalPath, "expected external log file for task ^" .. taskId)
+	local externalContent = h.read_file(externalPath)
+	h.assert_contains(externalContent, "# Logs:")
+	h.assert_contains(externalContent, "> Task ID: ^a3f7b2")
+	h.assert_contains(externalContent, "#done(2026-02-14)")
+	h.assert_contains(externalContent, "State: DONE | Cervinia, Italy Snowboarding - 2009-02-22 | 17th anniversary")
 
 	h.cleanup(path)
+	cleanupLogs()
 end)
 
 h.test("creates log section for task without existing logs", function()
@@ -199,6 +229,7 @@ h.test("creates log section for task without existing logs", function()
 	}, "\n") .. "\n"
 
 	local path = h.create_temp_file(fileContent)
+	local logsDir, cleanupLogs = setupLogsDir(path)
 
 	-- Simulate done action: write updated date
 	local fileLines = common.readFileLines(path)
@@ -212,18 +243,26 @@ h.test("creates log section for task without existing logs", function()
 	fileLines[3] = newLine
 	common.writeFileLines(path, fileLines)
 
-	-- Add log entry (creates Tada Logs section)
+	-- Add log entry (creates Tada Logs section + external log file)
 	tasklog.addLogEntry(path, taskId, "done", "2026-03-15", "State: DONE | Some anniversary - 2020-03-15 | 6th anniversary")
 
-	-- Verify
+	-- Source file: ::: Tada Logs section with wikilink to external file
 	local result = h.read_file(path)
 	h.assert_contains(result, "@ann(2027-03-15 +1y -7d)")
 	h.assert_contains(result, "^" .. taskId)
 	h.assert_contains(result, "::: Tada Logs")
-	h.assert_contains(result, "[" .. taskId .. "]:")
-	h.assert_contains(result, "Some anniversary - 2020-03-15 | 6th anniversary")
+	h.assert_contains(result, "^" .. taskId .. ": [[")
+
+	-- External log file: contains the log entry
+	local externalPath = findExternalLogFile(logsDir, taskId)
+	h.assert_not_nil(externalPath, "expected external log file for task ^" .. taskId)
+	local externalContent = h.read_file(externalPath)
+	h.assert_contains(externalContent, "> Task ID: ^" .. taskId)
+	h.assert_contains(externalContent, "#done(2026-03-15)")
+	h.assert_contains(externalContent, "Some anniversary - 2020-03-15 | 6th anniversary")
 
 	h.cleanup(path)
+	cleanupLogs()
 end)
 
 h.test("task stays open (no [/] or @done) after @ann done", function()
@@ -373,16 +412,25 @@ h.test("advances +3m repeater on @due task and stays open", function()
 	fileLines[3] = newLine
 	h.assert_true(common.writeFileLines(path, fileLines))
 
+	local logsDir, cleanupLogs = setupLogsDir(path)
 	local logMsg = "State: DONE | due: 2026-02-15"
 	h.assert_true(tasklog.addLogEntry(path, "d4e5f6", "done", "2026-02-27", logMsg))
 
-	-- Verify file contents
+	-- Source: task line advanced + ::: Tada Logs wikilink
 	local result = h.read_file(path)
 	h.assert_contains(result, "@due(2026-05-15 +3m)")
 	h.assert_contains(result, "::: Tada Logs")
-	h.assert_contains(result, "State: DONE | due: 2026-02-15")
+	h.assert_contains(result, "^d4e5f6: [[")
+
+	-- External log file: contains the log entry
+	local externalPath = findExternalLogFile(logsDir, "d4e5f6")
+	h.assert_not_nil(externalPath, "expected external log file for task ^d4e5f6")
+	local externalContent = h.read_file(externalPath)
+	h.assert_contains(externalContent, "State: DONE | due: 2026-02-15")
+	h.assert_contains(externalContent, "#done(2026-02-27)")
 
 	h.cleanup(path)
+	cleanupLogs()
 end)
 
 h.test("advances .+1m from-completion repeater on @due task", function()
@@ -520,17 +568,26 @@ h.test("full repeating @due done flow: file write + log entry", function()
 	h.assert_true(common.writeFileLines(path, fileLines))
 
 	-- Log
+	local logsDir, cleanupLogs = setupLogsDir(path)
 	local logMsg = "State: DONE | due: 2026-02-15\nBooked Osaka trip"
 	h.assert_true(tasklog.addLogEntry(path, "ff5a6b", "done", "2026-02-27", logMsg))
 
-	-- Verify: Plan trips advanced, Plan/Check Experiments untouched
+	-- Source: Plan trips advanced, Plan/Check Experiments untouched, wikilink present
 	local result = h.read_file(path)
 	h.assert_contains(result, "Plan/Check Experiments (Q goal) @due(2026-02-15 +3m)")
 	h.assert_contains(result, "Plan trips (Q goals) @due(2026-05-15 +3m)")
-	h.assert_contains(result, "Booked Osaka trip")
-	h.assert_contains(result, "[ff5a6b]:")
+	h.assert_contains(result, "::: Tada Logs")
+	h.assert_contains(result, "^ff5a6b: [[")
+
+	-- External log file: contains the log entry (note text included)
+	local externalPath = findExternalLogFile(logsDir, "ff5a6b")
+	h.assert_not_nil(externalPath, "expected external log file for task ^ff5a6b")
+	local externalContent = h.read_file(externalPath)
+	h.assert_contains(externalContent, "Booked Osaka trip")
+	h.assert_contains(externalContent, "#done(2026-02-27)")
 
 	h.cleanup(path)
+	cleanupLogs()
 end)
 
 -- Print summary

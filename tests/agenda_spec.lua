@@ -232,5 +232,99 @@ h.test("done task with @kill() is not flagged as expired", function()
 	h.assert_eq(agenda._isExpiredByKill(task, "2026-02-26"), false)
 end)
 
+-- ============================================================
+h.describe("agenda.collectBdayAnnForDate — overdue @ann/@bday")
+-- ============================================================
+
+h.test("@ann task shows as overdue when occurrence date has passed", function()
+	-- Anniversary was on April 5, today is April 13. Should be overdue.
+	local tasks = {
+		mockTask("- [ ] Wedding Anniversary - 2015-04-05 @ann(2026-04-05 +1y)"),
+	}
+	local items = agenda._collectBdayAnnForDate(tasks, "2026-04-13", "2026-04-13")
+	h.assert_eq(#items, 1)
+	h.assert_eq(items[1].type, "anniversary_overdue")
+	h.assert_eq(items[1]._daysAgo, 8)
+	h.assert_contains(items[1].display, "Wedding Anniversary")
+end)
+
+h.test("@bday task shows as overdue when occurrence date has passed", function()
+	-- Birthday was on March 20, today is April 13. Should be overdue.
+	local tasks = {
+		mockTask("- [ ] Mom's Birthday - 1951-03-20 @bday(2026-03-20 +1y)"),
+	}
+	local items = agenda._collectBdayAnnForDate(tasks, "2026-04-13", "2026-04-13")
+	h.assert_eq(#items, 1)
+	h.assert_eq(items[1].type, "birthday_overdue")
+	h.assert_eq(items[1]._daysAgo, 24)
+	h.assert_contains(items[1].display, "Mom's Birthday")
+end)
+
+h.test("overdue @ann includes correct ordinal", function()
+	local tasks = {
+		mockTask("- [ ] Wedding Anniversary - 2015-04-05 @ann(2026-04-05 +1y)"),
+	}
+	local items = agenda._collectBdayAnnForDate(tasks, "2026-04-13", "2026-04-13")
+	h.assert_eq(#items, 1)
+	-- 2026 - 2015 = 11th
+	h.assert_contains(items[1].display, "11th")
+end)
+
+h.test("done @ann task does NOT show as overdue", function()
+	-- Task is marked done, should not appear as overdue
+	local tasks = {
+		mockTask("- [/] Wedding Anniversary - 2015-04-05 @ann(2027-04-05 +1y) @done(2026-04-05)"),
+	}
+	local items = agenda._collectBdayAnnForDate(tasks, "2026-04-13", "2026-04-13")
+	h.assert_eq(#items, 0, "Done task should not show as overdue")
+end)
+
+h.test("killed @bday task does NOT show as overdue", function()
+	local tasks = {
+		mockTask("- [X] Old Birthday @bday(2026-03-15 +1y) @kill(2026-03-15)"),
+	}
+	local items = agenda._collectBdayAnnForDate(tasks, "2026-04-13", "2026-04-13")
+	h.assert_eq(#items, 0, "Killed task should not show as overdue")
+end)
+
+h.test("@ann task on its exact date is NOT overdue (shows as normal)", function()
+	local tasks = {
+		mockTask("- [ ] Wedding Anniversary - 2015-04-05 @ann(2026-04-05 +1y)"),
+	}
+	local items = agenda._collectBdayAnnForDate(tasks, "2026-04-05", "2026-04-05")
+	-- Should be a normal anniversary item, not overdue
+	h.assert_eq(#items, 1)
+	h.assert_eq(items[1].type, "anniversary")
+end)
+
+h.test("future @ann task is NOT overdue", function()
+	-- Anniversary is June 10, today is April 13. Not overdue.
+	local tasks = {
+		mockTask("- [ ] Event @ann(2026-06-10 +1y)"),
+	}
+	local items = agenda._collectBdayAnnForDate(tasks, "2026-04-13", "2026-04-13")
+	h.assert_eq(#items, 0, "Future event should not show as overdue")
+end)
+
+h.test("overdue only shows when target date equals current date", function()
+	-- Overdue should only pin to today, not show on arbitrary past dates
+	local tasks = {
+		mockTask("- [ ] Event @ann(2026-04-05 +1y)"),
+	}
+	-- Looking at April 10 but today is April 13 — should NOT show on April 10
+	local items = agenda._collectBdayAnnForDate(tasks, "2026-04-10", "2026-04-13")
+	h.assert_eq(#items, 0, "Overdue should only appear on current date, not other past dates")
+end)
+
+h.test("@bday without repeater shows as overdue when past", function()
+	-- One-time birthday event, date has passed
+	local tasks = {
+		mockTask("- [ ] Party @bday(2026-03-01)"),
+	}
+	local items = agenda._collectBdayAnnForDate(tasks, "2026-04-13", "2026-04-13")
+	h.assert_eq(#items, 1)
+	h.assert_eq(items[1].type, "birthday_overdue")
+end)
+
 -- Print summary
 return h.summary()

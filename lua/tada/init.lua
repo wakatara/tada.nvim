@@ -126,6 +126,30 @@ local function setup(opts)
 		tasklog.showLogsModal(filePath, task.taskId, taskText, lineNum)
 	end, {})
 
+	-- Rename the external log file for the task under cursor to match current task text.
+	vim.api.nvim_create_user_command("TadaRenameTaskLog", function()
+		local tasklog = require("tada.tasklog")
+		local currentBuf = vim.api.nvim_get_current_buf()
+		local filePath = vim.api.nvim_buf_get_name(currentBuf)
+		local lineNum = vim.api.nvim_win_get_cursor(0)[1]
+		local line = vim.fn.getline(lineNum)
+		if not parser.isTask(line) then
+			print("Not a task line")
+			return
+		end
+		local task = parser.parseTask(line, lineNum, filePath)
+		if not task or not task.taskId then
+			print("Task has no ID")
+			return
+		end
+		local ok, msg = tasklog.renameLogFile(filePath, task.taskId)
+		if ok then
+			print("TadaRenameTaskLog: " .. (msg or "ok"))
+		else
+			vim.notify("TadaRenameTaskLog failed: " .. (msg or "unknown"), vim.log.levels.ERROR)
+		end
+	end, { desc = "Rename external log file to match current task text" })
+
 	-- Legacy aliases
 	vim.api.nvim_create_user_command("TadaCheck", function()
 		actions.taskAction("done")

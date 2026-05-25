@@ -322,6 +322,23 @@ local function getAgendaTasks(startUnix, endUnix)
 				})
 			end
 
+			-- Handle overdue: occurrence passed but task still open — pin to today
+			if occurrenceUnix < todayUnix and task.status ~= "done" and task.status ~= "killed" then
+				if days[currentDateStr] then
+					local daysAgo = common.daysBetween(occurrenceDateStr, currentDateStr)
+					local prefix = string.format("%2d d. ago: ", daysAgo)
+					table.insert(days[currentDateStr], {
+						filePath = task.filePath,
+						lineNum = task.lineNum,
+						display = prefix .. emoji .. " " .. task.text .. ordinalSuffix,
+						task = task,
+						type = "overdue",
+						sortOrder = 3,
+						_daysAgo = daysAgo,
+					})
+				end
+			end
+
 			-- Handle warning
 			if info.warning then
 				local warningStart = parser.subtractWarningPeriod(
@@ -398,6 +415,7 @@ local function getAgendaTasks(startUnix, endUnix)
 		if bdayStr then
 			local bdayInfo = parser.parseBdayAnn(bdayStr)
 			if bdayInfo then
+				-- Same sortOrder as anniversaries so they interleave by date
 				addAnnualEvent(task, bdayInfo, "🎂", "birthday", 1)
 			end
 		end
@@ -406,7 +424,8 @@ local function getAgendaTasks(startUnix, endUnix)
 		if annStr then
 			local annInfo = parser.parseBdayAnn(annStr)
 			if annInfo then
-				addAnnualEvent(task, annInfo, "🎉", "anniversary", 2)
+				-- Same sortOrder as birthdays so they interleave by date
+				addAnnualEvent(task, annInfo, "🎉", "anniversary", 1)
 			end
 		end
 
@@ -438,8 +457,8 @@ local function getAgendaTasks(startUnix, endUnix)
 		end
 	end
 
-	-- Sort each day's items so birthdays appear first, then anniversaries, then others
-	-- Within each group, closest dates appear first
+	-- Sort each day's items: bday/ann (sortOrder=1, interleaved by daysUntil),
+	-- then calendar events (sortOrder=5), then tasks (sortOrder=10).
 	for _, dateStr in ipairs(sortedDates) do
 		table.sort(days[dateStr], function(a, b)
 			local orderA = a.sortOrder or 10
@@ -504,7 +523,8 @@ local function collectBdayAnnForDate(allTasks, targetDateStr, currentDateStr)
 
 		local emoji = bdayStr and "🎂" or "🎉"
 		local eventType = bdayStr and "birthday" or "anniversary"
-		local bdaySortOrder = bdayStr and 1 or 2
+		-- Same sortOrder for both so they interleave by date in agenda sort sites
+		local bdaySortOrder = 1
 
 		-- Check if this year's occurrence falls on the target date
 		if info.month == targetMonth and info.day == targetDay and targetYear >= info.year then
@@ -521,6 +541,28 @@ local function collectBdayAnnForDate(allTasks, targetDateStr, currentDateStr)
 				sortOrder = bdaySortOrder,
 				daysUntil = 0,
 			})
+		end
+
+		-- Check if this year's occurrence is overdue (date has passed, task still open)
+		if targetYear >= info.year and task.status ~= "done" and task.status ~= "killed" then
+			local occurrenceDateStr = string.format("%04d-%02d-%02d", targetYear, info.month, info.day)
+			if occurrenceDateStr < targetDateStr and targetDateStr == currentDateStr then
+				local originalYear = parser.extractOriginalEventYear(task.line)
+				local yearsCount = originalYear and (targetYear - originalYear) or (targetYear - info.year)
+				local ordinalSuffix = yearsCount > 0 and (" (" .. parser.getOrdinal(yearsCount) .. ")") or ""
+				local daysAgo = common.daysBetween(occurrenceDateStr, targetDateStr)
+
+				table.insert(items, {
+					filePath = task.filePath,
+					lineNum = task.lineNum,
+					display = emoji .. " " .. task.text .. ordinalSuffix,
+					task = task,
+					type = eventType .. "_overdue",
+					sortOrder = bdaySortOrder,
+					daysUntil = 0,
+					_daysAgo = daysAgo,
+				})
+			end
 		end
 
 		-- Check if a warning should show on the target date
@@ -681,10 +723,18 @@ local function getDailyAgendaTasks(targetDateStr)
 		end
 	end
 
-	-- 2b: Birthday/anniversary items
+	-- 2b: Birthday/anniversary items (overdue ones go to overdueItems)
 	local bdayAnnItems = collectBdayAnnForDate(allTasks, targetDateStr, currentDateStr)
 	for _, item in ipairs(bdayAnnItems) do
-		table.insert(todayItems, item)
+		if item.type == "birthday_overdue" or item.type == "anniversary_overdue" then
+			local daysAgo = item._daysAgo or 0
+			item.display = string.format("%2d d. ago: ", daysAgo) .. item.display
+			item.type = "overdue"
+			item.sortOrder = 3
+			table.insert(overdueItems, item)
+		else
+			table.insert(todayItems, item)
+		end
 	end
 
 	-- 2c: Scheduled (@do), due (@due), overdue, done/killed, dateless tasks
@@ -844,13 +894,17 @@ local function getDailyAgendaTasks(targetDateStr)
 	end
 
 	-- === PASS 3: Collect "Due Soon" items ===
-	-- Track which bday/ann tasks are already shown in Today (event or warning)
+	-- Track which bday/ann tasks are already shown in Today or Overdue
 	local bdayAnnShownKeys = {}
 	for _, item in ipairs(todayItems) do
 		if item.type == "birthday" or item.type == "anniversary"
 			or item.type == "birthday_warning" or item.type == "anniversary_warning" then
 			bdayAnnShownKeys[item.filePath .. ":" .. item.lineNum] = true
 		end
+	end
+	for _, item in ipairs(overdueItems) do
+		local key = item.filePath .. ":" .. item.lineNum
+		bdayAnnShownKeys[key] = true
 	end
 
 	for _, task in ipairs(allTasks) do
@@ -998,8 +1052,8 @@ local function getDailyAgendaTasks(targetDateStr)
 	end)
 
 	-- Sort Today items by sortOrder, then by daysUntil (for bday/ann), then by start time
-	-- Birthdays (sortOrder=1) appear before anniversaries (sortOrder=2)
-	-- Within each group, closest dates appear first
+	-- Birthdays and anniversaries share sortOrder=1 → interleaved by daysUntil (closest first)
+	-- Calendar events sortOrder=5; tasks default sortOrder=10
 	-- All-day calendar events ("00:00") sort before timed events
 	table.sort(todayItems, function(a, b)
 		local orderA = a.sortOrder or 10
