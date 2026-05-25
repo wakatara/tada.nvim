@@ -1,0 +1,8 @@
+.DS_Store
+
+# AI cruft
+CLAUDE.md
+CLAUD*.md
+.claude
+.gemini
+

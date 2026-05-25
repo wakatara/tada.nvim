@@ -1,0 +1,113 @@
+-- tada/config.lua
+-- Configuration module for tada.nvim
+
+local config = {}
+
+config.config = {}
+
+config.initConfig = function(opts)
+	opts = opts or {}
+
+	-- Required: directories/files to scan for tasks
+	config.config.agendaFiles = opts.agendaFiles or { "~/Documents/tada" }
+
+	-- Inbox file for quick capture
+	config.config.inboxFile = opts.inboxFile or "~/Documents/tada/inbox.md"
+
+	-- Calendar events file (calendar.txt format)
+	config.config.calendarFile = opts.calendarFile or nil
+
+	-- Peeps directories for @ping() scanning
+	config.config.peepsDirs = opts.peepsDirs or nil
+
+	-- Journal entries directory for Morning Pages existence check
+	config.config.journalsDir = opts.journalsDir or nil
+
+	-- Agenda view settings
+	config.config.agendaViewPageItems = opts.agendaViewPageItems or 10
+	config.config.agendaViewSplitOrientation = opts.agendaViewSplitOrientation or "horizontal"
+
+	-- Warning defaults
+	config.config.defaultWarningDays = opts.defaultWarningDays or 3
+
+	-- Due Soon section: how many days ahead to show upcoming deadlines
+	config.config.dueSoonDays = opts.dueSoonDays or 10
+
+	-- Dashboard settings
+	config.config.dashboardSplitOrientation = opts.dashboardSplitOrientation or "horizontal"
+	config.config.dashboard = opts.dashboard or {
+		{
+			"All Open Tasks",
+			{
+				status = { "open" },
+				tags = {},
+				due = "",
+				do_ = "",
+			},
+		},
+	}
+
+	-- Date/time format preferences
+	config.config.dateFormat = opts.dateFormat or "%Y-%m-%d"
+	config.config.timeFormat = opts.timeFormat or "%H:%M"
+	config.config.defaultTimezone = opts.defaultTimezone or nil -- nil means use system timezone
+
+	-- Colors for content tags (#tags)
+	config.config.tagColor = opts.tagColor or "blue"
+	config.config.titleColor = opts.titleColor or "yellow"
+
+	-- Task state colors
+	config.config.openTaskColor = opts.openTaskColor or "cyan"
+	config.config.doneTaskColor = opts.doneTaskColor or "green"
+	config.config.killedTaskColor = opts.killedTaskColor or "gray"
+	config.config.overdueColor = opts.overdueColor or "red"
+
+	-- Reserved tag colors (@tags)
+	config.config.addColor = opts.addColor or "gray"
+	config.config.doColor = opts.doColor or "cyan"
+	config.config.dueColor = opts.dueColor or "red"
+	config.config.doneColor = opts.doneColor or "green"
+	config.config.killColor = opts.killColor or "gray"
+
+	-- Date modifier colors
+	config.config.repeaterColor = opts.repeaterColor or "magenta"
+	config.config.warningColor = opts.warningColor or "orange"
+
+	-- Concealment settings
+	config.config.concealReservedTags = opts.concealReservedTags
+	if config.config.concealReservedTags == nil then
+		config.config.concealReservedTags = true -- enabled by default
+	end
+
+	config.config.concealTaskId = opts.concealTaskId
+	if config.config.concealTaskId == nil then
+		config.config.concealTaskId = true -- enabled by default
+	end
+
+	-- Telescope integration
+	config.config.useTelescope = opts.useTelescope
+	if config.config.useTelescope == nil then
+		config.config.useTelescope = true -- enabled by default if available
+	end
+
+	-- Calendar integration (requires renerocksai/calendar-vim)
+	config.config.plug_into_calendar = opts.plug_into_calendar
+	if config.config.plug_into_calendar == nil then
+		config.config.plug_into_calendar = true -- enabled by default
+	end
+
+	config.config.calendar_opts = opts.calendar_opts or {}
+	-- calendar week display mode: 1 = 'WK01', 2 = 'WK 1', 3 = 'KW01', 4 = 'KW 1', 5 = '1'
+	config.config.calendar_opts.weeknm = config.config.calendar_opts.weeknm or 4
+	-- use monday as first day of week (1 = monday, 0 = sunday)
+	config.config.calendar_opts.calendar_monday = config.config.calendar_opts.calendar_monday or 1
+	-- calendar mark placement: 'left', 'right', 'left-fit'
+	config.config.calendar_opts.calendar_mark = config.config.calendar_opts.calendar_mark or "left-fit"
+
+	-- Legacy aliases
+	config.config.deadTaskColor = config.config.killedTaskColor
+
+	return config
+end
+
+return config
