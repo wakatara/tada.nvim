@@ -63,7 +63,10 @@ local function weeksBetween(from, to)
 	local t_y, t_m, t_d = parser.isoWeekToDate(tonumber(ty), tonumber(tw))
 	local f_unix = os.time({ year = f_y, month = f_m, day = f_d, hour = 12 })
 	local t_unix = os.time({ year = t_y, month = t_m, day = t_d, hour = 12 })
-	return math.floor((t_unix - f_unix) / parser.oneWeek)
+	-- Round, don't floor: both anchors are ISO-week Mondays so the span is a
+	-- whole number of weeks, but a DST transition in between leaves it an hour
+	-- short (or long), which math.floor would miscount as one week fewer.
+	return math.floor((t_unix - f_unix) / parser.oneWeek + 0.5)
 end
 
 ---Collect ping items from peeps directories

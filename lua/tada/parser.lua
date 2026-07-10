@@ -941,9 +941,11 @@ parser.getIsoWeek = function(year, month, day)
 	local t = os.time({ year = year, month = month, day = day, hour = 12 })
 	local dt = os.date("*t", t)
 
-	-- Day of year
-	local jan1 = os.time({ year = year, month = 1, day = 1, hour = 12 })
-	local day_of_year = math.floor((t - jan1) / parser.oneDay) + 1
+	-- Day of year. Use os.date's yday field rather than dividing an elapsed
+	-- second count by oneDay: across a DST spring-forward, noon-to-noon spans
+	-- one hour short of a whole number of days, so math.floor drops a day and
+	-- the ISO week comes out one too low for every date after the transition.
+	local day_of_year = dt.yday
 
 	-- Weekday (1=Monday, 7=Sunday for ISO)
 	local weekday = dt.wday == 1 and 7 or (dt.wday - 1)

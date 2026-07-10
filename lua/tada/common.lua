@@ -187,7 +187,10 @@ common.daysBetween = function(fromDateStr, toDateStr)
 	local tYear, tMonth, tDay = toDateStr:match("(%d%d%d%d)-(%d%d)-(%d%d)")
 	local tUnix = os.time({ year = tonumber(tYear), month = tonumber(tMonth), day = tonumber(tDay) })
 
-	return math.floor((tUnix - fUnix) / common.oneDay)
+	-- Round, don't floor: both anchors are midnight calendar dates so the span
+	-- is a whole number of days, but a DST transition in between leaves it an
+	-- hour short (or long), which math.floor would miscount as one day fewer.
+	return math.floor((tUnix - fUnix) / common.oneDay + 0.5)
 end
 
 ---Format remaining days as human-readable string

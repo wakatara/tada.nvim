@@ -1556,10 +1556,12 @@ local function rerenderFromCache()
 
 	local renderLines = renderFromSections(cachedSections, cachedViewState.headerLines)
 
+	vim.api.nvim_buf_set_option(agendaBuf, "readonly", false)
 	vim.api.nvim_buf_set_option(agendaBuf, "modifiable", true)
 	vim.api.nvim_buf_set_lines(agendaBuf, 0, -1, false, renderLines)
 	applyHighlights(agendaBuf, renderLines)
 	vim.api.nvim_buf_set_option(agendaBuf, "modifiable", false)
+	vim.api.nvim_buf_set_option(agendaBuf, "readonly", true)
 	vim.api.nvim_buf_set_option(agendaBuf, "modified", false)
 
 	return true
@@ -1706,7 +1708,10 @@ local function renderAgenda(createNew)
 		end
 	end
 
-	-- Set buffer content
+	-- Set buffer content. Clear readonly first: on a re-render the buffer is
+	-- still flagged readonly from the previous pass, and nvim_buf_set_lines
+	-- warns with "W10: Changing a readonly file" even though modifiable is on.
+	vim.api.nvim_buf_set_option(agendaBuf, "readonly", false)
 	vim.api.nvim_buf_set_option(agendaBuf, "modifiable", true)
 	vim.api.nvim_buf_set_lines(agendaBuf, 0, -1, false, renderLines)
 
@@ -1740,8 +1745,14 @@ local function renderAgenda(createNew)
 			local taskInfo = lineItemMap[cursorLine]
 			local success = false
 			if taskInfo.type == "ping" then
-				-- For pings, convert day-based shifts to week-based
-				local weeks = days >= 7 and math.floor(days / 7) or (days > 0 and 1 or -1)
+				-- For pings, convert day-based shifts to week-based:
+				-- +/- (1 day) -> 1 week, ]/[ (1 week) -> 4 weeks.
+				local weeks
+				if math.abs(days) >= 7 then
+					weeks = days > 0 and 4 or -4
+				else
+					weeks = days > 0 and 1 or -1
+				end
 				success = pingparser.shiftPingWeek(taskInfo.filePath, taskInfo.lineNum, weeks)
 			elseif taskInfo.task and taskInfo.task.status == "calendar" then
 				success = calparser.shiftEventDate(taskInfo.filePath, taskInfo.lineNum, days)
