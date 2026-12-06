@@ -14,6 +14,20 @@ config.initConfig = function(opts)
 	-- Inbox file for quick capture
 	config.config.inboxFile = opts.inboxFile or "~/Documents/tada/inbox.md"
 
+	-- Directory names never scanned for tasks. Template files hold literal
+	-- placeholder task lines ("- [ ] Submit {{title}} @due(YYYY-MM-DD)") which
+	-- are not real tasks and must never reach the agenda.
+	config.config.excludeDirs = opts.excludeDirs or { "Templates", "templates" }
+
+	-- Drop tasks whose @do()/@due() is present but empty or unparseable:
+	-- "@due()", "@due(YYYY-MM-DD)", "@do({{date:YYYY-MM-DD}})". Without this they
+	-- parse as *dateless* and land in Today, which is how template lines leaked
+	-- into the agenda.
+	config.config.ignorePlaceholderDates = opts.ignorePlaceholderDates
+	if config.config.ignorePlaceholderDates == nil then
+		config.config.ignorePlaceholderDates = true
+	end
+
 	-- External per-task log file location. Each task's logs live in
 	-- <taskLogsDir>/<id>-<slug>.md, referenced from source files via wikilink
 	-- in the ::: Tada Logs section: ^<id>: [[<id>-<slug>]]
@@ -35,7 +49,6 @@ config.initConfig = function(opts)
 	end
 
 	-- Calendar events file (calendar.txt format)
-	config.config.calendarFile = opts.calendarFile or nil
 
 	-- Peeps directories for @ping() scanning
 	config.config.peepsDirs = opts.peepsDirs or nil
@@ -45,6 +58,24 @@ config.initConfig = function(opts)
 
 	-- Agenda view settings
 	config.config.agendaViewPageItems = opts.agendaViewPageItems or 10
+	-- Agenda float geometry. Fractions of the screen; 1.0 = full.
+	config.config.agendaWidth = opts.agendaWidth or 1.0
+	config.config.agendaHeight = opts.agendaHeight or 1.0
+	config.config.agendaBorder = opts.agendaBorder or "rounded"
+	-- Ordered groups for the "Due Soon" window, org-super-agenda style.
+	-- First match wins; unmatched items fall to a catch-all section.
+	-- Defaults to NO grouping: these are per-user tags, so the grouping belongs
+	-- in the user's setup() call, not baked into the plugin.
+	config.config.agendaDueSoonGroups = opts.agendaDueSoonGroups or {}
+	-- Time grid for the daily view, mirroring `org-agenda-time-grid'. The hours
+	-- are org's own defaults. Only entries whose @do/@due carried a real HH:MM
+	-- appear in the grid; all-day tasks stay listed above it. Set
+	-- agendaShowTimeGrid = false to turn the whole thing off.
+	config.config.agendaShowTimeGrid = opts.agendaShowTimeGrid ~= false
+	config.config.agendaTimeGrid = opts.agendaTimeGrid or { 8, 10, 12, 14, 16, 18, 20 }
+	config.config.agendaTimeGridDots = opts.agendaTimeGridDots or "......"
+	config.config.agendaTimeGridRule = opts.agendaTimeGridRule or "----------------"
+	config.config.agendaTimeGridNow = opts.agendaTimeGridNow or "now - - - - - - - - - - -"
 	config.config.agendaViewSplitOrientation = opts.agendaViewSplitOrientation or "horizontal"
 
 	-- Warning defaults

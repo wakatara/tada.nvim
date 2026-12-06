@@ -57,6 +57,15 @@ local function setup(opts)
 	end, {})
 
 	-- Date Pickers (using new names)
+	-- Insert a bare date at the cursor, in any buffer -- org's `C-c .`. Unlike
+	-- TadaSchedule/TadaDeadline these do not require a task line.
+	vim.api.nvim_create_user_command("TadaDate", function()
+		actions.insertDateAtCursor(false)
+	end, { desc = "Insert a date at the cursor" })
+	vim.api.nvim_create_user_command("TadaDateTime", function()
+		actions.insertDateAtCursor(true)
+	end, { desc = "Insert a date and time at the cursor" })
+
 	vim.api.nvim_create_user_command("TadaSchedule", actions.addDoDate, {})
 	vim.api.nvim_create_user_command("TadaDeadline", actions.addDueDate, {})
 	-- Legacy aliases
@@ -233,16 +242,30 @@ local function setup(opts)
 			end
 		end, dateOpts)
 
-		-- S-Up: -7 days (1 week earlier)
+		-- S-Up / S-Down: on a date tag, shift it a week; on a list item, move
+		-- the item (with its children) among its siblings and renumber an
+		-- ordered list; anywhere else, plain cursor motion.
+		local listmove = require("tada.listmove")
 		vim.keymap.set("n", "<S-Up>", function()
-			if not actions.shiftDateAtCursor(-7) then
+			if not actions.shiftDateAtCursor(-7, true) and not listmove.moveItem(-1) then
 				vim.cmd("normal! k")
 			end
 		end, dateOpts)
 
-		-- S-Down: +7 days (1 week later)
 		vim.keymap.set("n", "<S-Down>", function()
-			if not actions.shiftDateAtCursor(7) then
+			if not actions.shiftDateAtCursor(7, true) and not listmove.moveItem(1) then
+				vim.cmd("normal! j")
+			end
+		end, dateOpts)
+
+		-- M-Up / M-Down: move the list item only, never touching dates.
+		vim.keymap.set("n", "<M-Up>", function()
+			if not listmove.moveItem(-1) then
+				vim.cmd("normal! k")
+			end
+		end, dateOpts)
+		vim.keymap.set("n", "<M-Down>", function()
+			if not listmove.moveItem(1) then
 				vim.cmd("normal! j")
 			end
 		end, dateOpts)
@@ -296,6 +319,10 @@ local function setup(opts)
 		vim.cmd("call matchadd('TadaDue', '@due([^)]*)')")
 		vim.cmd("call matchadd('TadaDone', '@done([^)]*)')")
 		vim.cmd("call matchadd('TadaKill', '@kill([^)]*)')")
+		-- Appointments and events read like scheduling, so they share @do's colour
+		vim.cmd("call matchadd('TadaDo', '@meet([^)]*)')")
+		vim.cmd("call matchadd('TadaDo', '@rdv([^)]*)')")
+		vim.cmd("call matchadd('TadaDo', '@event([^)]*)')")
 
 		-- Legacy syntax (# prefix)
 		vim.cmd("call matchadd('TadaDo', '#do([^)]*)')")

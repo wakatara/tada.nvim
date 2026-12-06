@@ -710,6 +710,9 @@ parser.extractTaskText = function(line)
 	text = text:gsub("@kill%([^%)]*%)", "")
 	text = text:gsub("@bday%([^%)]*%)", "")
 	text = text:gsub("@ann%([^%)]*%)", "")
+	text = text:gsub("@meet%([^%)]*%)", "")
+	text = text:gsub("@rdv%([^%)]*%)", "")
+	text = text:gsub("@event%([^%)]*%)", "")
 	text = text:gsub("@inbox%([^%)]*%)", "")
 	text = text:gsub("@in%([^%)]*%)", "")
 	-- Remove bare @inbox and @in tags
@@ -844,6 +847,17 @@ parser.parseTask = function(line, lineNum, filePath)
 		task.due_raw = due_str
 	end
 
+	-- A date tag that is present but empty or unparseable is a template
+	-- placeholder -- "@due()", "@due(YYYY-MM-DD)", "@do({{date:YYYY-MM-DD}})" --
+	-- not a real schedule. extractDo/extractDue need one char inside the parens,
+	-- so the empty forms are matched separately here. Flagged rather than dropped
+	-- so callers decide; without it the task looks merely dateless and the agenda
+	-- files it under Today.
+	task.hasPlaceholderDate = line:match("@do%(%s*%)") ~= nil
+		or line:match("@due%(%s*%)") ~= nil
+		or (do_str ~= nil and task.do_ == nil)
+		or (due_str ~= nil and task.due == nil)
+
 	-- Parse @done() timestamp
 	local done_str = parser.extractDone(line)
 	if done_str then
@@ -864,6 +878,9 @@ parser.parseTask = function(line, lineNum, filePath)
 			task.kill_raw = cancelled_str
 		end
 	end
+
+	-- Appointment / multi-day event on a task line (@meet/@rdv/@event)
+	parser.attachCalendar(task, line)
 
 	return task
 end
@@ -1056,6 +1073,418 @@ end
 parser.removeReservedTag = function(line, tag_name)
 	local pattern = "%s*@" .. tag_name .. "%([^%)]*%)"
 	return line:gsub(pattern, "")
+end
+
+-- ============================================================================
+-- Calendar tags: @meet()/@rdv() appointments and @event() ranges
+-- ============================================================================
+--
+--   @meet(2026-12-13 14:00-16:00)            appointment, end optional
+--   @rdv(2026-12-15 10:00-10:30+10 +1w -1d)  alias of @meet
+--   @event(2026-12-20--2026-12-28)           inclusive date range
+--   @event(2027-01-02 22:00+08--2027-01-02 11:00-10)  each end has its own TZ
+--
+-- Times are wall-clock times as written; the timezone is kept but not
+-- converted, exactly as for @do(). Order inside the parens: when, repeater,
+-- warning.
+
+local WEEKDAYS = { "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat" }
+
+---Locale-independent short weekday name ("Mon") for a date.
+---@return string
+local function weekdayName(year, month, day)
+	return WEEKDAYS[os.date("*t", os.time({ year = year, month = month, day = day, hour = 12 })).wday]
+end
+parser.weekdayName = weekdayName
+
+---Find a calendar tag that starts a word (line start or after whitespace), so
+---"x@event(" in an address never matches.
+---@param line string
+---@param name string tag name without "@"
+---@return number|nil startCol, number|nil endCol, string|nil content
+local function findWordTag(line, name)
+	local pat = "@" .. name .. "%(([^%)]*)%)"
+	local init = 1
+	while true do
+		local s, e, content = line:find(pat, init)
+		if not s then
+			return nil
+		end
+		if s == 1 or line:sub(s - 1, s - 1):match("%s") then
+			return s, e, content
+		end
+		init = e + 1
+	end
+end
+
+---Locate the calendar tag on a line.
+---@param line string
+---@return string|nil name ("meet" | "rdv" | "event"), number|nil startCol, number|nil endCol, string|nil content
+parser.findCalendarTag = function(line)
+	for _, name in ipairs({ "meet", "rdv", "event" }) do
+		local s, e, content = findWordTag(line, name)
+		if s then
+			return name, s, e, content
+		end
+	end
+	return nil
+end
+
+---@param line string
+---@return string|nil content, string|nil name ("meet" or "rdv")
+parser.extractMeet = function(line)
+	for _, name in ipairs({ "meet", "rdv" }) do
+		local _, _, content = findWordTag(line, name)
+		if content then
+			return content, name
+		end
+	end
+	return nil
+end
+
+---@param line string
+---@return string|nil content
+parser.extractEvent = function(line)
+	local _, _, content = findWordTag(line, "event")
+	return content
+end
+
+local function validDate(y, m, d)
+	local t = os.date("*t", os.time({ year = y, month = m, day = d, hour = 12 }))
+	return t.year == y and t.month == m and t.day == d
+end
+
+local function validTime(h, mi)
+	return h and mi and h >= 0 and h <= 23 and mi >= 0 and mi <= 59
+end
+
+---Parse "DATE [Wkd] [HH:MM]" at position `pos` (anchored).
+---@return table|nil point { year, month, day, hasWeekday, hour, min, hasTime }, number nextPos
+local function parsePoint(s, pos)
+	local _, e, y, m, d = s:find("^%s*(%d%d%d%d)%-(%d%d)%-(%d%d)", pos)
+	if not e then
+		return nil, pos
+	end
+	local p = { year = tonumber(y), month = tonumber(m), day = tonumber(d), hasTime = false }
+	if not validDate(p.year, p.month, p.day) then
+		return nil, pos
+	end
+	pos = e + 1
+	local _, we = s:find("^%s+%a%a%a%f[%A]", pos)
+	if we then
+		p.hasWeekday = true
+		pos = we + 1
+	end
+	local _, te, hh, mm = s:find("^%s+(%d%d?):(%d%d)", pos)
+	if te then
+		p.hour, p.min, p.hasTime = tonumber(hh), tonumber(mm), true
+		if not validTime(p.hour, p.min) then
+			return nil, pos
+		end
+		pos = te + 1
+	end
+	return p, pos
+end
+
+---Parse a "+08" / "-10" / "+05:30" suffix attached directly to a time.
+local function parseTzAt(s, pos)
+	local _, e, tz = s:find("^([+-]%d%d:?%d?%d?)", pos)
+	if e and not s:sub(e + 1, e + 1):match("[%w]") then
+		return tz, e + 1
+	end
+	return nil, pos
+end
+
+---Repeater and warning tokens after the when-part. Unknown tokens are ignored.
+local function parseModifiers(rest)
+	local repeater, warning
+	for tok in rest:gmatch("%S+") do
+		if not repeater and tok:match("^%.?%+%+?%d+[hdwmy]$") then
+			repeater = parser.parseRepeater(tok)
+		elseif not warning and tok:match("^%-%d+[hdwmy]$") then
+			warning = parser.parseWarning(tok)
+		end
+	end
+	return repeater, warning
+end
+
+---Absolute ordering key in minutes: wall clock, minus the timezone when given.
+local function pointKey(p, tz)
+	local days = math.floor(os.time({ year = p.year, month = p.month, day = p.day, hour = 12 }) / 86400)
+	local mins = days * 1440 + (p.hour or 0) * 60 + (p.min or 0)
+	local off = tz and parser.parseTimezone(tz)
+	if off then
+		mins = mins - math.floor(off * 60 + 0.5)
+	end
+	return mins
+end
+
+---Parse the content of @meet()/@rdv().
+---Format: DATE [Wkd] [START[-END][±TZ]] [repeater] [warning]
+---@param content string
+---@return table|nil spec { kind="meet", year, month, day, start={hour,min}|nil, ["end"]={hour,min}|nil, overnight, tz_str, repeater, warning, original }
+parser.parseMeet = function(content)
+	if not content then
+		return nil
+	end
+	local p, pos = parsePoint(content, 1)
+	if not p then
+		return nil
+	end
+	local spec = {
+		kind = "meet",
+		year = p.year,
+		month = p.month,
+		day = p.day,
+		hasWeekday = p.hasWeekday,
+		original = content,
+	}
+	if p.hasTime then
+		spec.start = { hour = p.hour, min = p.min }
+		local _, e, hh, mm = content:find("^%-(%d%d?):(%d%d)", pos)
+		if e then
+			local eh, em = tonumber(hh), tonumber(mm)
+			if not validTime(eh, em) then
+				return nil
+			end
+			spec["end"] = { hour = eh, min = em }
+			spec.overnight = (eh * 60 + em) < (p.hour * 60 + p.min)
+			pos = e + 1
+		end
+		spec.tz_str, pos = parseTzAt(content, pos)
+	end
+	spec.repeater, spec.warning = parseModifiers(content:sub(pos))
+	return spec
+end
+
+---Parse the content of @event().
+---Format: START[--END] [repeater] [warning], each end "DATE [Wkd] [HH:MM[±TZ]]".
+---A single date is a one-day event.
+---@param content string
+---@return table|nil spec { kind="event", start=point, ["end"]=point, repeater, warning, original } (nil if end < start)
+parser.parseEvent = function(content)
+	if not content then
+		return nil
+	end
+	local sep = content:find("%-%-%s*%d%d%d%d%-%d%d%-%d%d")
+	local startPart = sep and content:sub(1, sep - 1) or content
+	local sp, spos = parsePoint(startPart, 1)
+	if not sp then
+		return nil
+	end
+	if sp.hasTime then
+		sp.tz_str, spos = parseTzAt(startPart, spos)
+	end
+	local ep, rest
+	if sep then
+		if startPart:sub(spos):match("%S") then
+			return nil -- junk between the start and "--"
+		end
+		local endPart = content:sub(sep + 2)
+		local epos
+		ep, epos = parsePoint(endPart, 1)
+		if not ep then
+			return nil
+		end
+		if ep.hasTime then
+			ep.tz_str, epos = parseTzAt(endPart, epos)
+		end
+		rest = endPart:sub(epos)
+	else
+		ep = { year = sp.year, month = sp.month, day = sp.day, hasTime = false }
+		rest = startPart:sub(spos)
+	end
+	-- A date-only end means "through the end of that day".
+	local endKey = pointKey(ep, ep.tz_str) + (ep.hasTime and 0 or 1439)
+	if endKey < pointKey(sp, sp.tz_str) then
+		return nil
+	end
+	local spec = { kind = "event", start = sp, ["end"] = ep, original = content }
+	spec.repeater, spec.warning = parseModifiers(rest)
+	return spec
+end
+
+---Start/end calendar dates of a parsed calendar spec (wall dates as written).
+---@return table startDate {year,month,day}, number lengthDays (0 = same day)
+local function specDates(spec)
+	local s, e
+	if spec.kind == "meet" then
+		s = { year = spec.year, month = spec.month, day = spec.day }
+		e = s
+		if spec.overnight then
+			local t = os.date("*t", os.time({ year = s.year, month = s.month, day = s.day + 1, hour = 12 }))
+			e = { year = t.year, month = t.month, day = t.day }
+		end
+	else
+		s = { year = spec.start.year, month = spec.start.month, day = spec.start.day }
+		e = { year = spec["end"].year, month = spec["end"].month, day = spec["end"].day }
+	end
+	local len = math.floor(
+		(os.time({ year = e.year, month = e.month, day = e.day, hour = 12 })
+			- os.time({ year = s.year, month = s.month, day = s.day, hour = 12 })) / 86400 + 0.5
+	)
+	return s, len
+end
+
+local function dateStr(t)
+	return string.format("%04d-%02d-%02d", t.year, t.month, t.day)
+end
+
+---Add `n` repeater units to a date (calendar arithmetic; hours count as days
+---only once they add up to whole days).
+local function addUnits(d, unit, n)
+	local t = { year = d.year, month = d.month, day = d.day, hour = 12 }
+	if unit == "d" then
+		t.day = t.day + n
+	elseif unit == "w" then
+		t.day = t.day + 7 * n
+	elseif unit == "m" then
+		t.month = t.month + n
+	elseif unit == "y" then
+		t.year = t.year + n
+	elseif unit == "h" then
+		t.day = t.day + math.floor(n / 24)
+	end
+	local r = os.date("*t", os.time(t))
+	return { year = r.year, month = r.month, day = r.day }
+end
+
+---Occurrences of a calendar spec that overlap [fromStr, toStr].
+---@param spec table parsed @meet/@event spec
+---@param fromStr string YYYY-MM-DD
+---@param toStr string YYYY-MM-DD
+---@param repeat_ boolean expand the repeater (calendar entries) or only the date as written (tasks)
+---@return table list of { index, startStr, endStr, lengthDays }
+parser.calendarOccurrences = function(spec, fromStr, toStr, repeat_)
+	local out = {}
+	local base, len = specDates(spec)
+	local rep = repeat_ and spec.repeater or nil
+	if rep and rep.unit == "h" and rep.count < 24 then
+		rep = nil -- sub-daily repeats have no meaning on a calendar day
+	end
+	for k = 0, rep and 20000 or 0 do
+		local s = rep and addUnits(base, rep.unit, k * rep.count) or base
+		local sStr = dateStr(s)
+		if sStr > toStr then
+			break
+		end
+		local eStr = dateStr(addUnits(s, "d", len))
+		if eStr >= fromStr then
+			table.insert(out, { index = k, startStr = sStr, endStr = eStr, lengthDays = len })
+		end
+	end
+	return out
+end
+
+---Shift every date inside a calendar tag's content by `days`, keeping times,
+---timezones, repeater and warning. A weekday written after a date is updated.
+---@param content string
+---@param days number
+---@return string
+parser.shiftCalendarContent = function(content, days)
+	return (content:gsub("(%d%d%d%d)%-(%d%d)%-(%d%d)(%s*)(%a?%a?%a?)", function(y, m, d, sp, wd)
+		local t = os.date("*t", os.time({ year = tonumber(y), month = tonumber(m), day = tonumber(d) + days, hour = 12 }))
+		local out = string.format("%04d-%02d-%02d", t.year, t.month, t.day)
+		if #wd == 3 and #sp > 0 then
+			for _, name in ipairs(WEEKDAYS) do
+				if name:lower() == wd:lower() then
+					return out .. sp .. WEEKDAYS[t.wday]
+				end
+			end
+		end
+		return out .. sp .. wd
+	end))
+end
+
+---Days from a spec's first date to its next start after a repeater step.
+---"+" steps from the written date, "++" keeps stepping until after today,
+---".+" steps from today.
+---@param spec table
+---@param todayStr string YYYY-MM-DD
+---@return number|nil days (nil when there is no usable repeater)
+parser.calendarRepeatDelta = function(spec, todayStr)
+	local rep = spec and spec.repeater
+	if not rep or (rep.unit == "h" and rep.count < 24) then
+		return nil
+	end
+	local base = specDates(spec)
+	local nextStart
+	if rep.type == ".+" then
+		local y, m, d = todayStr:match("(%d+)-(%d+)-(%d+)")
+		nextStart = addUnits({ year = tonumber(y), month = tonumber(m), day = tonumber(d) }, rep.unit, rep.count)
+	else
+		nextStart = addUnits(base, rep.unit, rep.count)
+		if rep.type == "++" then
+			local k = 1
+			while dateStr(nextStart) <= todayStr and k < 20000 do
+				k = k + 1
+				nextStart = addUnits(base, rep.unit, k * rep.count)
+			end
+		end
+	end
+	return math.floor(
+		(os.time({ year = nextStart.year, month = nextStart.month, day = nextStart.day, hour = 12 })
+			- os.time({ year = base.year, month = base.month, day = base.day, hour = 12 })) / 86400 + 0.5
+	)
+end
+
+---Is this line a plain bullet (no checkbox) carrying a calendar tag?
+---@param line string
+---@return boolean
+parser.isCalendarEntry = function(line)
+	if not line:match("^%s*[-*]%s+") or parser.isTask(line) then
+		return false
+	end
+	return parser.findCalendarTag(line) ~= nil
+end
+
+---Attach parsed @meet/@rdv/@event specs to a task or entry table.
+local function attachCalendar(obj, line)
+	local meetStr, meetName = parser.extractMeet(line)
+	if meetStr then
+		obj.meet = parser.parseMeet(meetStr)
+		obj.meet_raw, obj.meet_tag = meetStr, meetName
+	end
+	local eventStr = parser.extractEvent(line)
+	if eventStr then
+		obj.event = parser.parseEvent(eventStr)
+		obj.event_raw = eventStr
+	end
+	-- Sort key for agendas: earliest clock time on the start day
+	local spec = obj.meet or obj.event
+	if obj.meet and obj.meet.start then
+		obj._startTime = string.format("%02d:%02d", obj.meet.start.hour, obj.meet.start.min)
+	elseif obj.event and obj.event.start.hasTime then
+		obj._startTime = string.format("%02d:%02d", obj.event.start.hour, obj.event.start.min)
+	end
+	return spec
+end
+parser.attachCalendar = attachCalendar
+
+---Parse a plain-bullet calendar entry. Entries have no state: status is
+---"calendar", the value the agenda already refuses done/kill/log on.
+---@param line string
+---@param lineNum number|nil
+---@param filePath string|nil
+---@return table|nil entry
+parser.parseCalendarEntry = function(line, lineNum, filePath)
+	if not parser.isCalendarEntry(line) then
+		return nil
+	end
+	local entry = {
+		isEntry = true,
+		status = "calendar",
+		line = line,
+		lineNum = lineNum,
+		filePath = filePath,
+		text = parser.extractTaskText((line:gsub("^%s*[-*]%s+", ""))),
+		tags = parser.extractTags(line),
+		taskId = parser.extractTaskId(line),
+	}
+	if not attachCalendar(entry, line) then
+		return nil -- tag present but unparseable
+	end
+	return entry
 end
 
 return parser

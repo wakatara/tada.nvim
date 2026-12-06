@@ -139,11 +139,11 @@ wikilink in the `::: Tada Logs` section at the bottom:
 > Created: 2026-05-26
 
 :2026-05-26 14:30:
-#do(2026-05-26 10:00+08)
+@do(2026-05-26 10:00+08)
 Started on it.
 
 :2026-05-26 09:15:
-#do(2026-05-26)
+@do(2026-05-26)
 Scheduled.
 ```
 
@@ -225,20 +225,48 @@ These older names still work but the canonical commands above are preferred:
 
 ## Agenda buffer keys
 
-Inside the agenda view buffer:
+Inside the agenda view buffer (press `?` or `g?` there for the same list):
 
-| Key                       | Action                                       |
-| ------------------------- | -------------------------------------------- |
-| `r`                       | Refresh (re-parse agenda files)              |
-| `<S-Right>` / `<S-Left>`  | Next / previous page                         |
-| `<Tab>`                   | Cycle view mode                              |
-| `<CR>`                    | Jump to task in source file                  |
-| `d`                       | Mark task done                               |
-| `l`                       | Add log entry to task                        |
-| `L`                       | Open logs modal for task                     |
-| `<leader>zl` / `gf`       | Follow link under cursor                     |
-| `<leader>tl` / `<leader>tL` / `<leader>td` / `<leader>tk` / `<leader>tt` | Alternate bindings (log/view-log/done/kill/toggle) |
-| `Q` / `<Esc>`             | Close                                        |
+| Key                        | Action |
+| -------------------------- | ------ |
+| `D`, `v d` / `v w` / `v m` | Day view / day / week / month view |
+| `-` / `+`                  | Page the view back / forward |
+| `<S-Left>` / `<S-Right>`   | Shift the date of the item under the cursor ±1 day (a ping item moves ±1 week); off an item, page the view |
+| `.`                        | Move the item under the cursor to today (time, timezone, repeater and warning kept); off an item, jump the view back to today |
+| `d` / `<leader>td`         | Mark task done |
+| `<leader>tk`               | Kill (cancel) task |
+| `<leader>tt`               | Set a ping item's week (ping items only) |
+| `l` / `<leader>tl`         | Add log entry to task |
+| `L` / `<leader>tL`         | Open logs modal for task |
+| `<CR>`                     | Jump to the item in its source file |
+| `gf` / `<leader>zl`        | Follow link under cursor |
+| `<Tab>`                    | Fold / unfold the section under the cursor |
+| `r`                        | Refresh (re-parse agenda files) |
+| `?` / `g?`                 | Key help |
+| `Q` / `<Esc>`              | Close |
+
+A date shift shows as a live overlay on the line; the agenda re-sorts once the
+cursor leaves it. Done, kill and log refuse plain calendar entries (`- … @meet(…)`),
+which have no done state.
+
+## Markdown buffer keys
+
+In any markdown buffer:
+
+| Key                     | Action |
+| ----------------------- | ------ |
+| `<S-Right>` / `<S-Left>` | Shift the nearest date tag on the line ±1 day |
+| `<S-Up>` / `<S-Down>`   | Cursor **on** a date tag: shift it ±1 week. On a list item: move the item up/down among its siblings. Otherwise: cursor up/down |
+| `<M-Up>` / `<M-Down>`   | Move the list item only (never touches dates) |
+
+Moving list items works like org-mode's: the item takes everything indented
+beneath it (sub-items, wrapped text) and swaps with the neighbouring item at
+the same level. Numbered lists are renumbered from their first number, so
+moving item 3 up makes it 2 and the old 2 becomes 3. Moves stop at the edge of
+the list and never leave the item's level or its parent. Bullets (`-`, `*`,
+`+`), numbers (`1.`, `1)`) and task lines all count; a different bullet
+character or delimiter starts a different list, as in CommonMark. Nothing
+moves inside fenced code. Each move is one undo step.
 
 ## Calendar picker
 
@@ -291,6 +319,30 @@ agenda (closest event first regardless of type).
 When you mark a recurring event done, the date is advanced and the task
 stays open. Each completion is logged in the external log file with the
 event type and timestamp.
+
+## Appointments and multi-day events
+
+```markdown
+- Coffee with Gabe @meet(2026-12-13 14:00-16:00)
+- Supervisor check-in @rdv(2026-12-15 10:00-10:30+10 +1w -1d)
+* Christmas in Ireland @event(2026-12-20--2026-12-28)
+- Flight SIN to HNL @event(2027-01-02 22:00+08--2027-01-02 11:00-10)
+- [ ] Dentist @meet(2027-01-08 09:15)
+```
+
+- `@meet()` is an appointment (`@rdv()` is an alias); `@event()` spans
+  days, start and end joined by `--`.
+- A plain `-` or `*` bullet is a **calendar entry**: it has no done/open
+  state, shows every repeat, is never overdue and stays out of dashboard
+  task groups. A task line with the same tag works too, and marking it done
+  advances a repeater.
+- Repeaters, warnings and optional timezones work as on `@do()`. Times are
+  shown as written.
+- `S-Left`/`S-Right` and `.` in the agenda move every date in the tag.
+- Entries inside fenced code blocks, template folders and the task-log
+  folder are ignored.
+
+Full rules: `markdown_task_agenda_spec.md`, "Appointments and Events".
 
 ## Requirements
 

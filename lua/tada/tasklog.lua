@@ -14,7 +14,7 @@
 --   > Created: YYYY-MM-DD
 --
 --   :2026-05-25 14:30:
---   #do(2026-05-25 10:00+08)
+--   @do(2026-05-25 10:00+08)
 --   Note about the event
 
 local config = require("tada.config")
@@ -312,6 +312,18 @@ local function skipHeader(fileLines)
 	return i
 end
 
+---Map an event type to the @-tag written in a log file. Events that have a
+---reserved task tag use that tag's spelling ("killed"/"cancelled" -> "kill"),
+---so a log reads with the same @do/@due/@done/@kill vocabulary as a task line.
+---@param eventType string
+---@return string
+local function eventTag(eventType)
+	if eventType == "killed" or eventType == "cancelled" or eventType == "dead" then
+		return "kill"
+	end
+	return eventType
+end
+
 ---Parse log entries from an external log file's lines.
 ---@param fileLines table External log file lines
 ---@return table entries Array of { date, events, notes }
@@ -330,22 +342,11 @@ tasklog.parseLogEntries = function(fileLines)
 			end
 			currentEntry = { date = dateStr, events = {}, notes = {} }
 		elseif currentEntry then
-			local doTimestamp = line:match("#do%(([^%)]+)%)")
-			local dueTimestamp = line:match("#due%(([^%)]+)%)")
-			local doneTimestamp = line:match("#done%(([^%)]+)%)")
-			local cancelledTimestamp = line:match("#cancelled%(([^%)]+)%)")
-			local rescheduledTimestamp = line:match("#rescheduled%(([^%)]+)%)")
-
-			if doTimestamp then
-				table.insert(currentEntry.events, { type = "do", timestamp = doTimestamp })
-			elseif dueTimestamp then
-				table.insert(currentEntry.events, { type = "due", timestamp = dueTimestamp })
-			elseif doneTimestamp then
-				table.insert(currentEntry.events, { type = "done", timestamp = doneTimestamp })
-			elseif cancelledTimestamp then
-				table.insert(currentEntry.events, { type = "cancelled", timestamp = cancelledTimestamp })
-			elseif rescheduledTimestamp then
-				table.insert(currentEntry.events, { type = "rescheduled", timestamp = rescheduledTimestamp })
+			-- An event line is the marker alone on its line: "@done(2026-05-25)".
+			-- The legacy "#done(...)" form is still read so old logs keep working.
+			local evType, evTimestamp = line:match("^%s*[@#](%a+)%(([^%)]+)%)%s*$")
+			if evType then
+				table.insert(currentEntry.events, { type = eventTag(evType), timestamp = evTimestamp })
 			elseif line:match("%S") then
 				table.insert(currentEntry.notes, line)
 			end
@@ -406,7 +407,7 @@ local function prependEntry(fileLines, entryLines)
 	return newLines
 end
 
----Add a structured log entry (with an event marker like #do/#due/#done).
+---Add a structured log entry (with an event marker like @do/@due/@done/@kill).
 ---@param sourceFilePath string
 ---@param taskId string
 ---@param eventType string "do" | "due" | "done" | "cancelled" | "rescheduled" | "skipped" | "reopened" | "killed"
@@ -424,7 +425,7 @@ tasklog.addLogEntry = function(sourceFilePath, taskId, eventType, timestamp, not
 
 	local entryLines = { ":" .. now .. ":" }
 	if eventType and timestamp then
-		table.insert(entryLines, "#" .. eventType .. "(" .. timestamp .. ")")
+		table.insert(entryLines, "@" .. eventTag(eventType) .. "(" .. timestamp .. ")")
 	end
 	if note then
 		table.insert(entryLines, note)
@@ -511,7 +512,7 @@ tasklog.formatForDisplay = function(entries)
 	for _, entry in ipairs(entries) do
 		table.insert(lines, ":" .. entry.date .. ":")
 		for _, event in ipairs(entry.events) do
-			table.insert(lines, "  #" .. event.type .. "(" .. event.timestamp .. ")")
+			table.insert(lines, "  @" .. event.type .. "(" .. event.timestamp .. ")")
 		end
 		for _, note in ipairs(entry.notes) do
 			table.insert(lines, "  " .. note)
@@ -537,7 +538,7 @@ tasklog.getLogsForDisplay = function(sourceFilePath, taskId)
 	for _, entry in ipairs(entries) do
 		table.insert(lines, ":" .. entry.date .. ":")
 		for _, event in ipairs(entry.events) do
-			table.insert(lines, "  #" .. event.type .. "(" .. event.timestamp .. ")")
+			table.insert(lines, "  @" .. event.type .. "(" .. event.timestamp .. ")")
 		end
 		for _, note in ipairs(entry.notes) do
 			table.insert(lines, "  " .. note)

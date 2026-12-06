@@ -28,9 +28,36 @@ common.listFiles = function(filesPath)
 		filePath = vim.fn.expand(filePath)
 
 		if isDirectory(filePath) then
-			local fileList = vim.fn.systemlist("rg --files --glob '!.*' --glob '*.md' --glob '*.mdx' " .. filePath)
-			for _, oneFile in ipairs(fileList) do
-				table.insert(files, oneFile)
+			-- List form: no shell, so paths containing spaces are safe. The old
+			-- string form ("rg ... " .. filePath) split the iCloud vault path at
+			-- "Library/Mobile Documents" and rg's error text was then handed to
+			-- readfile(), which is what broke TadaAgenda entirely.
+			local rgCmd = {
+				"rg",
+				"--files",
+				"--glob",
+				"!.*",
+				"--glob",
+				"*.md",
+				"--glob",
+				"*.mdx",
+			}
+			-- Template dirs hold placeholder task lines; never scan them.
+			for _, dir in ipairs(config.config.excludeDirs or {}) do
+				table.insert(rgCmd, "--glob")
+				table.insert(rgCmd, "!**/" .. dir .. "/**")
+			end
+			table.insert(rgCmd, filePath)
+			local fileList = vim.fn.systemlist(rgCmd)
+			if vim.v.shell_error ~= 0 then
+				vim.notify(
+					("tada: rg failed for %s\n%s"):format(filePath, table.concat(fileList, "\n")),
+					vim.log.levels.ERROR
+				)
+			else
+				for _, oneFile in ipairs(fileList) do
+					table.insert(files, oneFile)
+				end
 			end
 		else
 			if vim.fn.filereadable(filePath) == 1 then
@@ -39,22 +66,57 @@ common.listFiles = function(filesPath)
 		end
 	end
 
+	-- rg --files walks in parallel, so its order changes run to run; sort so
+	-- every scan (and every agenda built from it) sees files in one order.
+	table.sort(files)
 	return files
 end
 
+---Is this file inside the task log folder? Calendar entries are never read
+---from logs: a log note that mentions "@meet(...)" is history, not a booking.
+local function inTaskLogsDir(filePath)
+	local dir = config.config.taskLogsDir
+	if not dir or dir == "" then
+		return false
+	end
+	dir = vim.fn.expand(dir):gsub("/+$", "") .. "/"
+	return filePath:sub(1, #dir) == dir
+end
+
 ---Get all tasks from configured agenda files
----@param filterOpts table|nil Optional filter options
----@return table List of parsed tasks
+---@param filterOpts table|nil Optional filter options. `withEntries = true`
+---  also collects plain-bullet calendar entries (@meet/@rdv/@event) in the
+---  same pass and returns them as a second value. Entries are never mixed
+---  into the task list, so dashboards and task counts stay tasks-only.
+---@return table tasks List of parsed tasks
+---@return table|nil entries Calendar entries, when requested
 common.getAllTasks = function(filterOpts)
 	filterOpts = filterOpts or {}
 	local tasks = {}
+	local entries = filterOpts.withEntries and {} or nil
 
 	for _, agendaFilePath in ipairs(common.listFiles(config.config.agendaFiles)) do
 		local file_content = vim.fn.readfile(agendaFilePath)
+		local scanEntries = entries and not inTaskLogsDir(agendaFilePath)
+		local inFence = false
 		if file_content then
 			for lineNum, line in ipairs(file_content) do
+				if scanEntries then
+					-- Fenced code holds examples, not bookings.
+					if line:match("^%s*```") or line:match("^%s*~~~") then
+						inFence = not inFence
+					elseif not inFence and parser.isCalendarEntry(line) then
+						local entry = parser.parseCalendarEntry(line, lineNum, agendaFilePath)
+						if entry then
+							table.insert(entries, entry)
+						end
+					end
+				end
 				if parser.isTask(line) then
 					local task = parser.parseTask(line, lineNum, agendaFilePath)
+					if task and task.hasPlaceholderDate and config.config.ignorePlaceholderDates then
+						task = nil
+					end
 					if task then
 						-- Apply filters
 						local include = true
@@ -121,7 +183,7 @@ common.getAllTasks = function(filterOpts)
 		end
 	end
 
-	return tasks
+	return tasks, entries
 end
 
 ---Get tasks scheduled for a specific date
@@ -270,13 +332,11 @@ common.updateTaskLine = function(filePath, lineNum, newLine)
 
 	fileLines[lineNum] = newLine
 
-	local writeFile = io.open(filePath, "w")
-	if not writeFile then
+	-- atomic replace (see writeFileLines): a truncate-in-place here would
+	-- generate iCloud conflict copies exactly the same way
+	if not common.writeFileLines(filePath, fileLines) then
 		return false
 	end
-
-	writeFile:write(table.concat(fileLines, "\n") .. "\n")
-	writeFile:close()
 
 	return true
 end
@@ -303,15 +363,52 @@ end
 ---@param filePath string
 ---@param lines table
 ---@return boolean
+---Write lines to a file by ATOMIC REPLACE.
+---
+---Do NOT go back to io.open(path, "w"). That truncates the file to zero and
+---refills it. Inside an iCloud Drive folder (this vault lives in
+---~/Library/Mobile Documents/...) iCloud sees the file emptied and then grown
+---again, treats it as a conflicting edit, and drops a "name 2.md" / "name 3.md"
+---copy next to it. Every task done / killed / date-shifted was spawning one,
+---and they then show up as duplicate agenda rows.
+---
+---Writing a sibling temp file and renaming over the original is a single atomic
+---replacement, which iCloud reconciles cleanly. The temp is a dotfile so that
+---neither Obsidian nor tada's own `rg --files --glob '!.*'` scan picks it up
+---mid-write.
+---@param filePath string
+---@param lines string[]
+---@return boolean success
 common.writeFileLines = function(filePath, lines)
-	local writeFile = io.open(filePath, "w")
+	local dir = filePath:match("^(.*)/[^/]*$") or "."
+	local base = filePath:match("([^/]*)$")
+	local tmp = dir .. "/." .. base .. ".tada-tmp"
+
+	local writeFile = io.open(tmp, "w")
 	if not writeFile then
 		return false
 	end
-
-	writeFile:write(table.concat(lines, "\n") .. "\n")
+	local ok = pcall(function()
+		writeFile:write(table.concat(lines, "\n") .. "\n")
+	end)
 	writeFile:close()
+	if not ok then
+		os.remove(tmp)
+		return false
+	end
 
+	-- keep the original's permissions rather than the temp file's
+	local perm = vim.fn.getfperm(filePath)
+
+	local renamed, err = os.rename(tmp, filePath)
+	if not renamed then
+		os.remove(tmp)
+		vim.notify(("tada: could not replace %s (%s)"):format(filePath, tostring(err)), vim.log.levels.ERROR)
+		return false
+	end
+	if perm and perm ~= "" then
+		pcall(vim.fn.setfperm, filePath, perm)
+	end
 	return true
 end
 

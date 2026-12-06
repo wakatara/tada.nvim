@@ -151,6 +151,27 @@ local function passesFilter(task, filter)
 		end
 	end
 
+	-- Overdue filter: same rule as the agenda's Overdue section -- an open
+	-- task whose @do or @due date is before today, not expired by a past @kill
+	if filter.overdue then
+		if task.status ~= "open" then
+			return false
+		end
+		local todayStr = os.date("%Y-%m-%d")
+		local function ds(d)
+			return d and string.format("%04d-%02d-%02d", d.year, d.month, d.day)
+		end
+		local killStr = ds(task.kill)
+		if killStr and killStr < todayStr then
+			return false
+		end
+		local doStr, dueStr = ds(task.do_), ds(task.due)
+		local late = (doStr and doStr < todayStr) or (dueStr and dueStr < todayStr)
+		if not late then
+			return false
+		end
+	end
+
 	return true
 end
 

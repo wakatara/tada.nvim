@@ -41,6 +41,22 @@ if not agenda_ok then
 	all_passed = false
 end
 
+-- Run calendar tests
+io.write("\n▶ Calendar Tests\n")
+package.loaded["tests.helpers"] = nil -- Reset helpers state
+local calendar_ok = dofile("tests/calendar_spec.lua")
+if not calendar_ok then
+	all_passed = false
+end
+
+-- Run list move tests
+io.write("\n▶ List Move Tests\n")
+package.loaded["tests.helpers"] = nil -- Reset helpers state
+local listmove_ok = dofile("tests/listmove_spec.lua")
+if not listmove_ok then
+	all_passed = false
+end
+
 -- Run pingparser tests
 io.write("\n▶ Pingparser Tests\n")
 package.loaded["tests.helpers"] = nil -- Reset helpers state

@@ -214,7 +214,7 @@ h.test("increments @ann date in file and adds log", function()
 	local externalContent = h.read_file(externalPath)
 	h.assert_contains(externalContent, "# Logs:")
 	h.assert_contains(externalContent, "> Task ID: ^a3f7b2")
-	h.assert_contains(externalContent, "#done(2026-02-14)")
+	h.assert_contains(externalContent, "@done(2026-02-14)")
 	h.assert_contains(externalContent, "State: DONE | Cervinia, Italy Snowboarding - 2009-02-22 | 17th anniversary")
 
 	h.cleanup(path)
@@ -258,7 +258,7 @@ h.test("creates log section for task without existing logs", function()
 	h.assert_not_nil(externalPath, "expected external log file for task ^" .. taskId)
 	local externalContent = h.read_file(externalPath)
 	h.assert_contains(externalContent, "> Task ID: ^" .. taskId)
-	h.assert_contains(externalContent, "#done(2026-03-15)")
+	h.assert_contains(externalContent, "@done(2026-03-15)")
 	h.assert_contains(externalContent, "Some anniversary - 2020-03-15 | 6th anniversary")
 
 	h.cleanup(path)
@@ -427,7 +427,7 @@ h.test("advances +3m repeater on @due task and stays open", function()
 	h.assert_not_nil(externalPath, "expected external log file for task ^d4e5f6")
 	local externalContent = h.read_file(externalPath)
 	h.assert_contains(externalContent, "State: DONE | due: 2026-02-15")
-	h.assert_contains(externalContent, "#done(2026-02-27)")
+	h.assert_contains(externalContent, "@done(2026-02-27)")
 
 	h.cleanup(path)
 	cleanupLogs()
@@ -584,10 +584,51 @@ h.test("full repeating @due done flow: file write + log entry", function()
 	h.assert_not_nil(externalPath, "expected external log file for task ^ff5a6b")
 	local externalContent = h.read_file(externalPath)
 	h.assert_contains(externalContent, "Booked Osaka trip")
-	h.assert_contains(externalContent, "#done(2026-02-27)")
+	h.assert_contains(externalContent, "@done(2026-02-27)")
 
 	h.cleanup(path)
 	cleanupLogs()
+end)
+
+h.describe("task log event markers")
+
+h.test("writes killed as @kill, never a #-marker", function()
+	local path = h.create_temp_file(table.concat({
+		"# Test",
+		"",
+		"- [X] Call the clinic @kill(2026-12-01) ^bb89ff",
+	}, "\n"))
+	local logsDir, cleanupLogs = setupLogsDir(path)
+	h.assert_true(tasklog.addLogEntry(path, "bb89ff", "killed", "2026-12-01", "Killed"))
+	local content = h.read_file(findExternalLogFile(logsDir, "bb89ff"))
+	h.assert_contains(content, "\n@kill(2026-12-01)\n")
+	h.assert_false(content:find("#kill", 1, true) ~= nil, "no #kill marker")
+	h.assert_false(content:find("#killed", 1, true) ~= nil, "no #killed marker")
+	h.cleanup(path)
+	cleanupLogs()
+end)
+
+h.test("parses @ and legacy # event lines; prose mentions stay notes", function()
+	local entries = tasklog.parseLogEntries({
+		"# Logs: x",
+		"",
+		"> Task ID: ^abc123",
+		"",
+		":2026-12-05 10:00:",
+		"@done(2026-12-05 10:00+00)",
+		"Moved it @do(2026-12-06) in passing",
+		"",
+		":2025-01-01 09:00:",
+		"#done(2025-01-01)",
+		"#killed(2025-01-02)",
+	})
+	h.assert_eq(#entries, 2)
+	h.assert_eq(#entries[1].events, 1)
+	h.assert_eq(entries[1].events[1].type, "done")
+	h.assert_eq(entries[1].notes[1], "Moved it @do(2026-12-06) in passing")
+	h.assert_eq(entries[2].events[1].type, "done")
+	h.assert_eq(entries[2].events[2].type, "kill")
+	h.assert_eq(entries[2].events[2].timestamp, "2025-01-02")
 end)
 
 -- Print summary

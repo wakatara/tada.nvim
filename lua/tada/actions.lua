@@ -13,6 +13,27 @@ local vim = vim
 
 local wrapText = common.wrapText
 
+---Days to the next occurrence of a task's repeating @meet/@rdv/@event, or nil.
+---@param task table parsed task
+---@return number|nil
+local function calendarRepeatDelta(task)
+	local spec = task.meet or task.event
+	return spec and parser.calendarRepeatDelta(spec, os.date("%Y-%m-%d")) or nil
+end
+
+---Move every date inside the line's calendar tag by `days`.
+---@param line string
+---@param days number
+---@return string newLine, string|nil originalContent, string|nil tagName
+local function advanceCalendarTag(line, days)
+	local name, s, e, content = parser.findCalendarTag(line)
+	if not name then
+		return line, nil, nil
+	end
+	local newTag = "@" .. name .. "(" .. parser.shiftCalendarContent(content, days) .. ")"
+	return line:sub(1, s - 1) .. newTag .. line:sub(e + 1), content, name
+end
+
 ---Mark a task as done
 ---@param filePath string Path to the file
 ---@param lineNum number Line number of the task
@@ -55,7 +76,8 @@ actions.doneTask = function(filePath, lineNum, refreshBuf)
 	end
 
 	-- Check if this is a repeating task
-	local isRepeating = (task.do_ and task.do_.repeater) or (task.due and task.due.repeater)
+	local calDelta = calendarRepeatDelta(task)
+	local isRepeating = (task.do_ and task.do_.repeater) or (task.due and task.due.repeater) or calDelta
 
 	-- Check for birthday/anniversary tags (recurring annual events)
 	local bdayStr = parser.extractBday(line)
@@ -116,6 +138,12 @@ actions.doneTask = function(filePath, lineNum, refreshBuf)
 			newLine = parser.setReservedTag(newLine, "due", newDueStr)
 		end
 
+		-- Advance @meet/@rdv/@event to its next occurrence (all dates move together)
+		local originalCal, calTag
+		if calDelta then
+			newLine, originalCal, calTag = advanceCalendarTag(newLine, calDelta)
+		end
+
 		-- Auto-create taskId if missing (needed for logging)
 		local taskId = task.taskId
 		if not taskId then
@@ -133,6 +161,9 @@ actions.doneTask = function(filePath, lineNum, refreshBuf)
 		if originalDueDate then
 			local origDate = originalDueDate:match("^[%d%-]+")
 			logMsg = logMsg .. " | due: " .. origDate
+		end
+		if originalCal then
+			logMsg = logMsg .. " | " .. calTag .. ": " .. originalCal:match("^[%d%-]+")
 		end
 		if noteText and noteText ~= "" then
 			logMsg = logMsg .. "\n" .. noteText
@@ -338,7 +369,16 @@ actions.killTask = function(filePath, lineNum, refreshBuf)
 	end
 
 	-- Check if this is a repeating task
-	local isRepeating = (task.do_ and task.do_.repeater) or (task.due and task.due.repeater)
+	local calDelta = calendarRepeatDelta(task)
+	local isRepeating = (task.do_ and task.do_.repeater) or (task.due and task.due.repeater) or calDelta
+
+	-- Prompt for a note on cancellation, mirroring doneTask's "Done note:".
+	-- Asked AFTER the guards above so we never prompt for a task that cannot be
+	-- killed. An empty note is fine; <Esc> leaves it empty too.
+	local noteText = vim.fn.input("Kill note: ")
+	if noteText and noteText ~= "" then
+		noteText = wrapText(noteText, 80)
+	end
 
 	local newLine = line
 	local timestamp = parser.generateTimestamp(false)
@@ -387,6 +427,12 @@ actions.killTask = function(filePath, lineNum, refreshBuf)
 			newLine = parser.setReservedTag(newLine, "due", newDueStr)
 		end
 
+		-- Advance @meet/@rdv/@event to its next occurrence (all dates move together)
+		local originalCal, calTag
+		if calDelta then
+			newLine, originalCal, calTag = advanceCalendarTag(newLine, calDelta)
+		end
+
 		-- Auto-create taskId if missing
 		local taskId = task.taskId
 		if not taskId then
@@ -404,6 +450,9 @@ actions.killTask = function(filePath, lineNum, refreshBuf)
 			local origDate = originalDueDate:match("^[%d%-]+")
 			logMsg = logMsg .. " | due: " .. origDate
 		end
+		if originalCal then
+			logMsg = logMsg .. " | " .. calTag .. ": " .. originalCal:match("^[%d%-]+")
+		end
 
 		fileLines[lineNum] = newLine
 
@@ -413,6 +462,9 @@ actions.killTask = function(filePath, lineNum, refreshBuf)
 		end
 
 		-- Log the skipped iteration
+		if noteText and noteText ~= "" then
+			logMsg = logMsg .. "\n" .. noteText
+		end
 		tasklog.addLogEntry(filePath, taskId, "skipped", timestamp, logMsg)
 
 		-- Refresh buffer
@@ -437,7 +489,11 @@ actions.killTask = function(filePath, lineNum, refreshBuf)
 
 	-- Add to task log if task has an ID
 	if task.taskId then
-		tasklog.addLogEntry(filePath, task.taskId, "killed", timestamp)
+		local logMsg = "Killed"
+		if noteText and noteText ~= "" then
+			logMsg = logMsg .. "\n" .. noteText
+		end
+		tasklog.addLogEntry(filePath, task.taskId, "killed", timestamp, logMsg)
 	end
 
 	-- Refresh buffer
@@ -760,14 +816,20 @@ end
 -- Date Shifting (Org-mode style S-Arrow)
 -- ============================================
 
+-- Tags whose content is shifted as a whole by parser.shiftCalendarContent
+local CALENDAR_TAGS = { meet = true, rdv = true, event = true }
+
 ---Find date tag at or near cursor position
 ---@param line string The line content
 ---@param col number Cursor column (1-indexed)
 ---@return string|nil tagType ("do" or "due"), number|nil startCol, number|nil endCol, string|nil dateStr
-local function findDateTagAtCursor(line, col)
+local function findDateTagAtCursor(line, col, strict)
 	local patterns = {
 		{ pattern = "@do%(([^%)]+)%)", tag = "do" },
 		{ pattern = "@due%(([^%)]+)%)", tag = "due" },
+		{ pattern = "@meet%(([^%)]+)%)", tag = "meet" },
+		{ pattern = "@rdv%(([^%)]+)%)", tag = "rdv" },
+		{ pattern = "@event%(([^%)]+)%)", tag = "event" },
 	}
 
 	local closest = nil
@@ -797,8 +859,8 @@ local function findDateTagAtCursor(line, col)
 		end
 	end
 
-	-- Return closest if within reasonable distance
-	if closest and closestDist < 50 then
+	-- Return closest if within reasonable distance (strict: cursor must be on it)
+	if not strict and closest and closestDist < 50 then
 		return closest.tag, closest.startCol, closest.endCol, closest.dateStr
 	end
 
@@ -881,14 +943,24 @@ end
 
 ---Shift date at cursor by specified days (for use in markdown buffers)
 ---@param days number Days to shift (positive = forward, negative = backward)
+---@param strict boolean|nil Only a date tag under the cursor counts (S-Up/S-Down,
+---which otherwise move the list item); default picks the nearest date on the line
 ---@return boolean success Whether a date was found and shifted
-actions.shiftDateAtCursor = function(days)
+actions.shiftDateAtCursor = function(days, strict)
 	local line = vim.fn.getline(".")
 	local col = vim.fn.col(".")
 
-	local tagType, startCol, endCol, dateStr = findDateTagAtCursor(line, col)
+	local tagType, startCol, endCol, dateStr = findDateTagAtCursor(line, col, strict)
 	if not tagType then
 		return false
+	end
+
+	-- Calendar tags: every date inside moves together (both ends of a range)
+	if CALENDAR_TAGS[tagType] then
+		local newContent = parser.shiftCalendarContent(dateStr, days)
+		vim.fn.setline(".", line:sub(1, startCol - 1) .. "@" .. tagType .. "(" .. newContent .. ")" .. line:sub(endCol + 1))
+		print(string.format("@%s %s %s", tagType, days > 0 and "→" or "←", newContent:match("^[%d%-]+")))
+		return true
 	end
 
 	local dateInfo = parseDateComponents(dateStr)
@@ -952,8 +1024,20 @@ actions.shiftDateInFile = function(filePath, lineNum, days)
 	end
 
 	if not tagType then
-		print("No @do or @due date found on this task")
-		return false
+		-- Calendar entries and appointment tasks: shift the whole tag
+		local calName, calStart, calEnd, calContent = parser.findCalendarTag(line)
+		if not calName then
+			print("No @do, @due, @meet, @rdv or @event date found on this line")
+			return false
+		end
+		local newContent = parser.shiftCalendarContent(calContent, days)
+		fileLines[lineNum] = line:sub(1, calStart - 1) .. "@" .. calName .. "(" .. newContent .. ")" .. line:sub(calEnd + 1)
+		if not common.writeFileLines(filePath, fileLines) then
+			print("Could not write file")
+			return false
+		end
+		print(string.format("@%s %s %s", calName, days > 0 and "→" or "←", newContent:match("^[%d%-]+")))
+		return true
 	end
 
 	local dateInfo = parseDateComponents(dateStr)
@@ -982,6 +1066,104 @@ actions.shiftDateInFile = function(filePath, lineNum, days)
 	print(string.format("@%s %s %s", tagType, direction, newDateStr:match("^[%d%-]+")))
 
 	return true
+end
+
+---Move a task's @do/@due date to today, leaving everything else on the stamp
+---alone -- time, timezone, repeater and warning period all survive.
+---
+---Implemented as a shift by the exact number of days between the task's date
+---and today, so it goes through `shiftDateInFile' and inherits its parsing,
+---suffix preservation and file-writing rather than duplicating them.
+---@param filePath string
+---@param lineNum number
+---@return boolean success
+actions.setDateInFileToToday = function(filePath, lineNum)
+	local fileLines = common.readFileLines(filePath)
+	if not fileLines then
+		print("Could not open file: " .. filePath)
+		return false
+	end
+
+	local line = fileLines[lineNum]
+	if not line then
+		return false
+	end
+
+	-- Same precedence as shiftDateInFile: @do, then @due, then a calendar tag
+	-- (whose start date is what moves to today).
+	local dateStr = line:match("@do%(([^%)]+)%)") or line:match("@due%(([^%)]+)%)")
+	if not dateStr then
+		local _, _, _, calContent = parser.findCalendarTag(line)
+		dateStr = calContent
+	end
+	if not dateStr then
+		print("No @do, @due, @meet, @rdv or @event date found on this line")
+		return false
+	end
+
+	local year, month, day = dateStr:match("^(%d%d%d%d)%-(%d%d)%-(%d%d)")
+	if not year then
+		print("Could not parse date: " .. dateStr)
+		return false
+	end
+
+	-- Compare at noon, not midnight: a DST boundary between the two dates can
+	-- make a midnight-to-midnight difference 23 or 25 hours and round the day
+	-- count off by one.
+	local taskNoon = os.time({ year = tonumber(year), month = tonumber(month), day = tonumber(day), hour = 12 })
+	local now = os.date("*t")
+	local todayNoon = os.time({ year = now.year, month = now.month, day = now.day, hour = 12 })
+	local delta = math.floor((todayNoon - taskNoon) / 86400 + 0.5)
+
+	if delta == 0 then
+		print("Already today")
+		return false
+	end
+
+	return actions.shiftDateInFile(filePath, lineNum, delta)
+end
+
+---Insert a date at the cursor, anywhere -- the org `C-c .` equivalent.
+---
+---`addDoDate'/`addDueDate' both refuse unless the cursor is on a task line,
+---because they attach an @do()/@due() tag to that task. This one has no such
+---guard: it drops a bare timestamp wherever you are, so it works in ordinary
+---prose in a telekasten note.
+---
+---The target buffer, window and cursor are captured BEFORE the calendar opens.
+---The calendar is a float that takes focus and is still focused when the
+---callback runs (it closes afterwards), so "current buffer" inside the callback
+---is the calendar, not the note.
+---@param withTime boolean include HH:MM in the inserted stamp
+actions.insertDateAtCursor = function(withTime)
+	local buf = vim.api.nvim_get_current_buf()
+	local win = vim.api.nvim_get_current_win()
+	local row, col = unpack(vim.api.nvim_win_get_cursor(win))
+
+	if not vim.bo[buf].modifiable then
+		print("Buffer is not modifiable")
+		return
+	end
+
+	calendar.open({
+		withTime = withTime and true or false,
+		onSelect = function(timestamp)
+			if not vim.api.nvim_buf_is_valid(buf) then
+				return
+			end
+			-- 0-indexed row, byte-indexed col; an empty line gives col 0 and this
+			-- still inserts correctly.
+			vim.api.nvim_buf_set_text(buf, row - 1, col, row - 1, col, { timestamp })
+			-- Deferred: the calendar window is closed immediately after this
+			-- callback returns, and moving the cursor before that would be undone.
+			vim.schedule(function()
+				if vim.api.nvim_win_is_valid(win) then
+					vim.api.nvim_set_current_win(win)
+					vim.api.nvim_win_set_cursor(win, { row, col + #timestamp })
+				end
+			end)
+		end,
+	})
 end
 
 return actions

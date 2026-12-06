@@ -5,7 +5,6 @@
 local config = require("tada.config")
 local common = require("tada.common")
 local parser = require("tada.parser")
-local calparser = require("tada.calparser")
 local pingparser = require("tada.pingparser")
 
 local agenda = {}
@@ -18,6 +17,57 @@ local agendaWin = nil
 local relativePage = 0
 local lineItemMap = {} -- Maps line number to task metadata
 local sectionLineMap = {} -- Maps line number to section name (for folding)
+
+---Format a day the way org-agenda-format-date-aligned does: weekday padded to
+---a fixed column, then day-of-month, month name and year -- e.g.
+---  "Sunday      30 August 2026"
+---The %e (space-padded day) keeps single-digit days from shifting the month.
+---@param unixTime number
+---@return string
+local function formatAgendaDate(unixTime)
+	local d = os.date("*t", unixTime)
+	return string.format(
+		"%-11s%2d %s %d",
+		os.date("%A", unixTime),
+		d.day,
+		os.date("%B", unixTime),
+		d.year
+	)
+end
+
+-- Width of the category column, matching org-agenda-prefix-format's %-16:c in
+-- ~/.config/emacs/init.el. The 16 is load-bearing: daily logs are named
+-- "2026-08-20-thu" (14 chars, 15 with the colon org appends), so 16 seats the
+-- longest common category with a single trailing space and nothing overruns.
+local CATEGORY_WIDTH = 16
+-- Width of the relative-date column ("In  2 d.:", "16 d. ago:", "(today)").
+-- LEFT-aligned and padded right: the labels start flush and the task text lands
+-- at a fixed column. Right-aligning these to line the colons up was tried on
+-- 2026-08-31 and reverted -- it left a ragged gap in front of every short label.
+local RELATIVE_DATE_WIDTH = 11
+local CATEGORY_PAD = "  " .. string.rep(" ", CATEGORY_WIDTH)
+
+---The org "category" column: the source file a task came from.
+---Org derives this from `org-get-category', which falls back to the file
+---basename; tada has no category property, so the basename IS the category.
+---@param filePath string|nil
+---@return string padded column, always CATEGORY_WIDTH wide
+local function categoryColumn(filePath)
+	if not filePath or filePath == "" then
+		return string.rep(" ", CATEGORY_WIDTH)
+	end
+	local name = (filePath:match("([^/]+)$") or filePath):gsub("%.md$", "")
+	-- Truncate to leave room for the colon AND at least one separating space,
+	-- so a long basename cannot butt up against the next column. Trailing
+	-- spaces are trimmed first, otherwise a cut lands as "2026-08-26 L01 :".
+	local maxName = CATEGORY_WIDTH - 2
+	if #name > maxName then
+		name = name:sub(1, maxName):gsub("%s+$", "")
+	end
+	name = name .. ":"
+	return name .. string.rep(" ", CATEGORY_WIDTH - #name)
+end
+
 local filterTags = {}
 local viewMode = "daily" -- "daily", "page", "week", "month", "quarter"
 local collapsedSections = {} -- Set of section names that are folded
@@ -38,10 +88,192 @@ local function formatTimeForDisplay(timeInfo)
 	if not timeInfo then
 		return ""
 	end
-	if timeInfo.hasTime and timeInfo.hour ~= 0 and timeInfo.min ~= 0 then
+	-- `and timeInfo.min ~= 0` used to be part of this test, which silently threw
+	-- away every on-the-hour time: 22:00 has min == 0, so "Weekly RPP @do(... 22:00)"
+	-- rendered with no time at all. The intent was to hide bare midnight, which is
+	-- what an all-day timestamp parses to -- so test for exactly that instead.
+	if timeInfo.hasTime and not (timeInfo.hour == 0 and timeInfo.min == 0) then
 		return string.format("%02d:%02d", timeInfo.hour, timeInfo.min)
 	end
 	return ""
+end
+
+---Minutes past midnight for an agenda item, or nil when it has no real clock
+---time. Only @do/@due timestamps that actually carried HH:MM count -- an
+---all-day task parses to 00:00 with hasTime false and stays out of the grid.
+---@param item table
+---@return number|nil
+local function itemTimeMinutes(item)
+	-- Calendar items (@meet/@rdv/@event) carry their own clock time: the start
+	-- on the first day, nothing on continuation days.
+	if item and item.timeMinutes then
+		return item.timeMinutes
+	end
+	local task = item and item.task
+	if not task then
+		return nil
+	end
+	-- NOT ipairs({ task.do_, task.due }): a task with only @due leaves index 1
+	-- nil, and ipairs stops dead there -- every due-only entry silently lost its
+	-- time and fell out of the grid.
+	for _, ts in ipairs({ task.do_ or false, task.due or false }) do
+		if ts and ts.hasTime and not (ts.hour == 0 and ts.min == 0) then
+			return ts.hour * 60 + ts.min
+		end
+	end
+	return nil
+end
+
+---Build org's time grid for a day, interleaving timed items between the grid
+---rows in clock order.
+---
+---Mirrors `org-agenda-time-grid', whose default is
+---  ((daily today require-timed) (800 1000 ... 2000) "......" "----------------")
+---so: fixed hourly rules, a "now" marker on today only, and -- per
+---`require-timed' -- no grid at all unless the day actually has a timed entry.
+---Untimed entries are left ahead of the grid, exactly as org lists them.
+---@param items table sorted agenda items for the day
+---@param isToday boolean whether the day being rendered is the real today
+---@return table items with grid rows spliced in
+---Final tie-break for every agenda sort: file, then line, then display text.
+---Lua's table.sort is not stable and the vault scan order can vary, so
+---without this, items that compare equal swap places between refreshes.
+local function stableOrder(a, b)
+	local ta, tb = a.task or {}, b.task or {}
+	local fa, fb = ta.filePath or "", tb.filePath or ""
+	if fa ~= fb then
+		return fa < fb
+	end
+	local la, lb = ta.lineNum or 0, tb.lineNum or 0
+	if la ~= lb then
+		return la < lb
+	end
+	return (a.display or "") < (b.display or "")
+end
+
+local function withTimeGrid(items, isToday)
+	local cfg = config.config
+	if cfg.agendaShowTimeGrid == false then
+		return items
+	end
+
+	local untimed, timed = {}, {}
+	for _, item in ipairs(items) do
+		local mins = itemTimeMinutes(item)
+		if mins then
+			item._gridMinutes = mins
+			table.insert(timed, item)
+		else
+			table.insert(untimed, item)
+		end
+	end
+
+	-- org's `require-timed': no timed entries, no grid.
+	if #timed == 0 then
+		return items
+	end
+
+	table.sort(timed, function(a, b)
+		if a._gridMinutes ~= b._gridMinutes then
+			return a._gridMinutes < b._gridMinutes
+		end
+		return stableOrder(a, b)
+	end)
+
+	-- Grid rows, plus the "now" rule when this really is today.
+	local rows = {}
+	for _, hour in ipairs(cfg.agendaTimeGrid or {}) do
+		table.insert(rows, {
+			_gridMinutes = hour * 60,
+			isGrid = true,
+			display = string.format("%2d:00%s %s", hour, cfg.agendaTimeGridDots, cfg.agendaTimeGridRule),
+		})
+	end
+	if isToday then
+		local now = os.date("*t")
+		table.insert(rows, {
+			_gridMinutes = now.hour * 60 + now.min,
+			isGrid = true,
+			isNow = true,
+			display = string.format("%2d:%02d%s %s", now.hour, now.min, cfg.agendaTimeGridDots, cfg.agendaTimeGridNow),
+		})
+	end
+
+	for _, item in ipairs(timed) do
+		table.insert(rows, item)
+	end
+	-- Stable within a minute: grid rule first, then "now", then entries, so a
+	-- task at exactly 16:00 reads as sitting below the 16:00 rule.
+	table.sort(rows, function(a, b)
+		if a._gridMinutes ~= b._gridMinutes then
+			return a._gridMinutes < b._gridMinutes
+		end
+		local function rank(x)
+			return (x.isGrid and not x.isNow) and 0 or (x.isNow and 1 or 2)
+		end
+		if rank(a) ~= rank(b) then
+			return rank(a) < rank(b)
+		end
+		return stableOrder(a, b)
+	end)
+
+	local out = {}
+	for _, item in ipairs(untimed) do
+		table.insert(out, item)
+	end
+	for _, item in ipairs(rows) do
+		table.insert(out, item)
+	end
+	return out
+end
+
+---The relative-date column: how far off a date is, in words, padded so every
+---section's text starts at the same column.
+---
+---The absolute date is deliberately NOT included. "In  2 d.:" already fixes the
+---day relative to the agenda date being viewed, so printing "2026-09-01 Tue"
+---next to it repeated the same fact and pushed the task text right.
+---@param targetDateStr string the day being viewed, YYYY-MM-DD
+---@param dateStr string the task's date, YYYY-MM-DD
+---@return string padded label
+local function relativeDateLabel(targetDateStr, dateStr)
+	local label
+	if dateStr == targetDateStr then
+		label = "(today)"
+	else
+		local days = common.daysBetween(targetDateStr, dateStr)
+		if days > 0 then
+			label = string.format("In %2d d.:", days)
+		else
+			label = string.format("%2d d. ago:", -days)
+		end
+	end
+	return label .. string.rep(" ", math.max(1, RELATIVE_DATE_WIDTH - #label))
+end
+
+---Is this file the configured inbox?
+---
+---Capture drops tasks into inboxFile without tagging them, so file location has
+---to count as inbox on its own -- otherwise a captured task falls straight
+---through to Today (or Due Soon) and the Inbox section only ever shows the
+---explicitly @in/@inbox-tagged ones.
+---
+---Compared as resolved absolute paths: the config value is a "~/..." string
+---while task.filePath is absolute, and either side may be a symlink.
+---@param filePath string|nil
+---@return boolean
+local function isInboxFile(filePath)
+	if not filePath or not config.config.inboxFile then
+		return false
+	end
+	local function canonical(path)
+		local expanded = vim.fn.expand(path)
+		return vim.fn.resolve(vim.fn.fnamemodify(expanded, ":p"))
+	end
+	local ok, result = pcall(function()
+		return canonical(filePath) == canonical(config.config.inboxFile)
+	end)
+	return ok and result or false
 end
 
 ---Check if a task should be included based on tag filters
@@ -84,6 +316,119 @@ local function isExpiredByKill(task, referenceDateStr)
 	return killDateStr < referenceDateStr
 end
 
+-- ============================================================================
+-- Calendar items: @meet()/@rdv() appointments and @event() ranges
+-- ============================================================================
+
+---YYYY-MM-DD plus n days (calendar arithmetic, DST-safe).
+local function addDaysStr(dateStr, n)
+	local y, m, d = dateStr:match("(%d+)-(%d+)-(%d+)")
+	return os.date("%Y-%m-%d", os.time({ year = tonumber(y), month = tonumber(m), day = tonumber(d) + n, hour = 12 }))
+end
+
+local function hhmm(t)
+	return string.format("%02d:%02d", t.hour, t.min)
+end
+
+---Label, clock time and text for one day of a calendar occurrence.
+---@param src table task or entry carrying .meet or .event
+---@param idx number day of the occurrence, 1-based
+---@param n number days the occurrence spans
+---@return string label ("14:00-16:00", "-01:00", "MEET:", "EVENT:"), number|nil minutes, string text
+local function calendarParts(src, idx, n)
+	local spec = src.meet or src.event
+	local label, minutes, tz
+	if spec.kind == "meet" then
+		local s, e = spec.start, spec["end"]
+		if not s then
+			label = "MEET:"
+		elseif idx == 1 then
+			label = hhmm(s) .. (e and ("-" .. hhmm(e)) or "")
+			minutes = s.hour * 60 + s.min
+		else
+			label = "-" .. hhmm(e) -- second day of an overnight appointment
+		end
+		tz = spec.tz_str
+	else
+		local s, e = spec.start, spec["end"]
+		if idx == 1 and s.hasTime then
+			label = hhmm(s) .. ((n == 1 and e.hasTime) and ("-" .. hhmm(e)) or "")
+			minutes = s.hour * 60 + s.min
+			tz = s.tz_str
+			if n == 1 and e.tz_str and e.tz_str ~= s.tz_str then
+				tz = (s.tz_str or "") .. "→" .. e.tz_str
+			end
+		elseif idx == n and e.hasTime then
+			label = "-" .. hhmm(e)
+			tz = e.tz_str
+		else
+			label = "EVENT:"
+		end
+	end
+	local text = src.text
+	if n > 1 then
+		text = text .. string.format(" (%d/%d)", idx, n)
+	end
+	if tz then
+		text = text .. " (" .. tz .. ")"
+	end
+	return label, minutes, text
+end
+
+---Calendar items for every day in [fromStr, toStr], keyed by date.
+---Open tasks carrying a calendar tag show the date as written (marking them
+---done advances a repeater); plain calendar entries show every repeater
+---occurrence. Neither is ever overdue: a past occurrence stays on its day.
+---@param tasks table parsed tasks
+---@param entries table|nil parsed calendar entries
+---@param fromStr string
+---@param toStr string
+---@param currentDateStr string real today, for @kill expiry
+---@param skipKeys table|nil "file:line" keys to leave out (inbox items)
+---@return table byDay { [dateStr] = { item, ... } }
+local function collectCalendarItems(tasks, entries, fromStr, toStr, currentDateStr, skipKeys)
+	local byDay = {}
+	local function add(src, expandRepeats)
+		local spec = src.meet or src.event
+		if not spec or not passesTagFilter(src) then
+			return
+		end
+		if skipKeys and skipKeys[src.filePath .. ":" .. src.lineNum] then
+			return
+		end
+		for _, occ in ipairs(parser.calendarOccurrences(spec, fromStr, toStr, expandRepeats)) do
+			local n = occ.lengthDays + 1
+			for i = 0, occ.lengthDays do
+				local dayStr = addDaysStr(occ.startStr, i)
+				if dayStr >= fromStr and dayStr <= toStr then
+					local label, minutes, text = calendarParts(src, i + 1, n)
+					byDay[dayStr] = byDay[dayStr] or {}
+					table.insert(byDay[dayStr], {
+						filePath = src.filePath,
+						lineNum = src.lineNum,
+						task = src,
+						type = "calendar",
+						sortOrder = 5,
+						timeMinutes = minutes,
+						label = label,
+						text = text,
+						kindWord = spec.kind == "meet" and "Meet: " or "Event: ",
+					})
+				end
+			end
+		end
+	end
+	for _, task in ipairs(tasks) do
+		if (task.meet or task.event) and task.status == "open" and not isExpiredByKill(task, currentDateStr) then
+			add(task, false)
+		end
+	end
+	for _, entry in ipairs(entries or {}) do
+		add(entry, true)
+	end
+	return byDay
+end
+
 ---Get tasks for the agenda view
 ---@param startUnix number Start timestamp
 ---@param endUnix number End timestamp
@@ -115,8 +460,8 @@ local function getAgendaTasks(startUnix, endUnix)
 		i = i + 1
 	end
 
-	-- Get all tasks
-	local allTasks = common.getAllTasks({ excludeDone = false })
+	-- Get all tasks (and plain-bullet calendar entries, same pass)
+	local allTasks, allEntries = common.getAllTasks({ excludeDone = false, withEntries = true })
 
 	for _, task in ipairs(allTasks) do
 		if not passesTagFilter(task) then
@@ -134,7 +479,7 @@ local function getAgendaTasks(startUnix, endUnix)
 		local taskDates = {}
 
 		-- Track if this task has any date
-		local hasAnyDate = task.do_ or task.due or task.done or task.kill
+		local hasAnyDate = task.do_ or task.due or task.done or task.kill or task.meet or task.event
 
 		-- Done/Killed tasks only appear on their completion/kill date (state machine)
 		-- They should NOT appear on @do/@due dates
@@ -266,6 +611,22 @@ local function getAgendaTasks(startUnix, endUnix)
 		end
 
 		::continue::
+	end
+
+	-- Appointments and multi-day events (@meet/@rdv/@event)
+	if #sortedDates > 0 then
+		local calByDay =
+			collectCalendarItems(allTasks, allEntries, sortedDates[1], sortedDates[#sortedDates], currentDateStr)
+		for dateStr, items in pairs(calByDay) do
+			for _, item in ipairs(items) do
+				if item.label:match("^%-?%d") then
+					item.display = item.label .. " | " .. item.kindWord .. item.text
+				else
+					item.display = item.kindWord .. item.text
+				end
+				table.insert(days[dateStr], item)
+			end
+		end
 	end
 
 	-- Process @bday and @ann items (birthdays and anniversaries)
@@ -432,31 +793,6 @@ local function getAgendaTasks(startUnix, endUnix)
 		::continue_bday::
 	end
 
-	-- Process calendar events
-	local calendarFile = config.config.calendarFile
-	if calendarFile then
-		local startDateStr = os.date("%Y-%m-%d", startUnix)
-		local endDateStr = os.date("%Y-%m-%d", endUnix)
-		local events = calparser.collectEvents(calendarFile, startDateStr, endDateStr)
-		for _, event in ipairs(events) do
-			if days[event.date] then
-				table.insert(days[event.date], {
-					filePath = event.filePath,
-					lineNum = event.lineNum,
-					display = "📅 " .. event.display,
-					task = {
-						text = event.text,
-						tags = {},
-						status = "calendar",
-						_startTime = event.startTime or "99:99",
-					},
-					type = "calendar",
-					sortOrder = 5,
-				})
-			end
-		end
-	end
-
 	-- Sort each day's items: bday/ann (sortOrder=1, interleaved by daysUntil),
 	-- then calendar events (sortOrder=5), then tasks (sortOrder=10).
 	for _, dateStr in ipairs(sortedDates) do
@@ -476,9 +812,11 @@ local function getAgendaTasks(startUnix, endUnix)
 			if a.type == "calendar" and b.type == "calendar" then
 				local timeA = a.task and a.task._startTime or "99:99"
 				local timeB = b.task and b.task._startTime or "99:99"
-				return timeA < timeB
+				if timeA ~= timeB then
+					return timeA < timeB
+				end
 			end
-			return false
+			return stableOrder(a, b)
 		end)
 	end
 
@@ -660,8 +998,8 @@ local function getDailyAgendaTasks(targetDateStr)
 	local dueSoonEndUnix = targetUnix + (dueSoonDays * common.oneDay)
 	local dueSoonEndStr = os.date("%Y-%m-%d", dueSoonEndUnix)
 
-	-- Collect all tasks once
-	local allTasks = common.getAllTasks({ excludeDone = false })
+	-- Collect all tasks once (and plain-bullet calendar entries, same pass)
+	local allTasks, allEntries = common.getAllTasks({ excludeDone = false, withEntries = true })
 
 	-- Accumulators for each section
 	local inboxItems = {}
@@ -685,13 +1023,34 @@ local function getDailyAgendaTasks(targetDateStr)
 			goto continue_inbox
 		end
 
-		if parser.isInbox(task.line) then
+		-- Tagged @in/@inbox, OR simply living in inbox.md.
+		if parser.isInbox(task.line) or isInboxFile(task.filePath) then
 			local key = task.filePath .. ":" .. task.lineNum
 			inboxTaskKeys[key] = true
+			-- An inbox item can still carry @do/@due -- capture from Raycast often
+			-- sets one. Show it in the same relative-date column the other sections
+			-- use, so a captured task that is due today reads as due today rather
+			-- than as an undated note. @do wins over @due, as everywhere else.
+			local stamp, kind
+			if task.do_ then
+				stamp, kind = task.do_, "Do: "
+			elseif task.due then
+				stamp, kind = task.due, "Due: "
+			end
+
+			local display = task.text
+			if stamp then
+				local stampStr = string.format("%04d-%02d-%02d", stamp.year, stamp.month, stamp.day)
+				-- Relative to the day being VIEWED, not the real today: every other
+				-- section labels against targetDateStr, and Inbox showing a different
+				-- frame of reference while paging would read as a bug.
+				display = relativeDateLabel(targetDateStr, stampStr) .. kind .. task.text
+			end
+
 			table.insert(inboxItems, {
 				filePath = task.filePath,
 				lineNum = task.lineNum,
-				display = task.text,
+				display = display,
 				task = task,
 				type = "inbox",
 			})
@@ -701,27 +1060,6 @@ local function getDailyAgendaTasks(targetDateStr)
 	end
 
 	-- === PASS 2: Collect "Today" items ===
-
-	-- 2a: Calendar events for target date
-	local calendarFile = config.config.calendarFile
-	if calendarFile then
-		local events = calparser.collectEvents(calendarFile, targetDateStr, targetDateStr)
-		for _, event in ipairs(events) do
-			table.insert(todayItems, {
-				filePath = event.filePath,
-				lineNum = event.lineNum,
-				display = "📅 " .. event.display,
-				task = {
-					text = event.text,
-					tags = {},
-					status = "calendar",
-					_startTime = event.startTime or "00:00",
-				},
-				type = "calendar",
-				sortOrder = 5,
-			})
-		end
-	end
 
 	-- 2b: Birthday/anniversary items (overdue ones go to overdueItems)
 	local bdayAnnItems = collectBdayAnnForDate(allTasks, targetDateStr, currentDateStr)
@@ -792,7 +1130,7 @@ local function getDailyAgendaTasks(targetDateStr)
 			goto continue_today
 		end
 
-		local hasAnyDate = task.do_ or task.due or task.done or task.kill
+		local hasAnyDate = task.do_ or task.due or task.done or task.kill or task.meet or task.event
 		local placedInToday = false
 
 		-- @do() scheduled for target date
@@ -893,6 +1231,17 @@ local function getDailyAgendaTasks(targetDateStr)
 		::continue_today::
 	end
 
+	-- 2d: Appointments and multi-day events (@meet/@rdv/@event) on this day.
+	-- Never overdue; inbox items stay in Inbox until refiled.
+	local calToday = collectCalendarItems(allTasks, allEntries, targetDateStr, targetDateStr, currentDateStr, inboxTaskKeys)
+	for _, item in ipairs(calToday[targetDateStr] or {}) do
+		-- Same 11-wide column as "DO:"/"DUE:"; a full "HH:MM-HH:MM" range
+		-- fills it, so it still gets one space before the text.
+		item.display = (#item.label >= 11 and (item.label .. " ") or string.format("%-11s", item.label)) .. item.text
+		todayTaskKeys[item.filePath .. ":" .. item.lineNum] = true
+		table.insert(todayItems, item)
+	end
+
 	-- === PASS 3: Collect "Due Soon" items ===
 	-- Track which bday/ann tasks are already shown in Today or Overdue
 	local bdayAnnShownKeys = {}
@@ -960,12 +1309,11 @@ local function getDailyAgendaTasks(targetDateStr)
 			local dueDateStr = string.format("%04d-%02d-%02d", task.due.year, task.due.month, task.due.day)
 			if dueDateStr > targetDateStr and dueDateStr <= dueSoonEndStr then
 				local daysUntil = common.daysBetween(targetDateStr, dueDateStr)
-				local dayAbbr = common.getShortWeekdayName(task.due.year, task.due.month, task.due.day)
-				local prefix = string.format("In %2d d.:  ", daysUntil)
+				local prefix = relativeDateLabel(targetDateStr, dueDateStr)
 				table.insert(dueSoonItems, {
 					filePath = task.filePath,
 					lineNum = task.lineNum,
-					display = prefix .. dueDateStr .. " " .. dayAbbr .. " Due: " .. task.text,
+					display = prefix .. "Due: " .. task.text,
 					task = task,
 					type = "due_soon",
 					_dueDateStr = dueDateStr,
@@ -988,12 +1336,11 @@ local function getDailyAgendaTasks(targetDateStr)
 				end
 				if not alreadyAdded then
 					local daysUntil = common.daysBetween(targetDateStr, doDateStr)
-					local dayAbbr = common.getShortWeekdayName(task.do_.year, task.do_.month, task.do_.day)
-					local prefix = string.format("In %2d d.:  ", daysUntil)
+					local prefix = relativeDateLabel(targetDateStr, doDateStr)
 					table.insert(dueSoonItems, {
 						filePath = task.filePath,
 						lineNum = task.lineNum,
-						display = prefix .. doDateStr .. " " .. dayAbbr .. " Do: " .. task.text,
+						display = prefix .. "Do: " .. task.text,
 						task = task,
 						type = "due_soon",
 						_dueDateStr = doDateStr,
@@ -1006,30 +1353,60 @@ local function getDailyAgendaTasks(targetDateStr)
 		::continue_soon::
 	end
 
-	-- === PASS 3b: Collect upcoming calendar events for Due Soon ===
-	if calendarFile then
-		-- Collect events from day after target through due-soon end
-		local nextDayUnix = targetUnix + common.oneDay
-		local nextDayStr = os.date("%Y-%m-%d", nextDayUnix)
-		local calEvents = calparser.collectEvents(calendarFile, nextDayStr, dueSoonEndStr)
-		for _, event in ipairs(calEvents) do
-			local daysUntil = common.daysBetween(targetDateStr, event.date)
-			local dayAbbr = common.getShortWeekdayName(event.year, event.month, event.day)
-			table.insert(dueSoonItems, {
-				filePath = event.filePath,
-				lineNum = event.lineNum,
-				display = string.format("In %2d d.:  ", daysUntil) .. event.date .. " " .. dayAbbr .. " 📅 " .. event.display,
-				task = {
-					text = event.text,
-					tags = {},
-					status = "calendar",
-					_startTime = event.startTime or "00:00",
-				},
-				type = "calendar",
-				_dueDateStr = event.date,
-				sortOrder = 5,
-			})
+	-- Upcoming appointments/events. With a warning (-Nx) they show from the
+	-- warning start; without one, inside the usual Due Soon window.
+	local function addCalendarSoon(src, expandRepeats)
+		local spec = src.meet or src.event
+		if not spec or not passesTagFilter(src) then
+			return
 		end
+		local key = src.filePath .. ":" .. src.lineNum
+		if inboxTaskKeys[key] or todayTaskKeys[key] then
+			return
+		end
+		local nextOcc
+		for _, occ in ipairs(parser.calendarOccurrences(spec, addDaysStr(targetDateStr, 1), addDaysStr(targetDateStr, 800), expandRepeats)) do
+			if occ.startStr > targetDateStr then
+				nextOcc = occ
+				break
+			end
+		end
+		if not nextOcc then
+			return
+		end
+		local visible
+		if spec.warning then
+			local y, m, d = nextOcc.startStr:match("(%d+)-(%d+)-(%d+)")
+			local ws = parser.subtractWarningPeriod({ year = tonumber(y), month = tonumber(m), day = tonumber(d) }, spec.warning)
+			visible = string.format("%04d-%02d-%02d", ws.year, ws.month, ws.day) <= targetDateStr
+		else
+			visible = nextOcc.startStr <= dueSoonEndStr
+		end
+		if not visible then
+			return
+		end
+		local label, _, text = calendarParts(src, 1, nextOcc.lengthDays + 1)
+		local when = label:match("^%d") and (label .. " ") or ""
+		table.insert(dueSoonItems, {
+			filePath = src.filePath,
+			lineNum = src.lineNum,
+			display = relativeDateLabel(targetDateStr, nextOcc.startStr)
+				.. (spec.kind == "meet" and "Meet: " or "Event: ")
+				.. when
+				.. text,
+			task = src,
+			type = "calendar",
+			_dueDateStr = nextOcc.startStr,
+			sortOrder = 5,
+		})
+	end
+	for _, task in ipairs(allTasks) do
+		if (task.meet or task.event) and task.status == "open" and not isExpiredByKill(task, currentDateStr) then
+			addCalendarSoon(task, false)
+		end
+	end
+	for _, entry in ipairs(allEntries or {}) do
+		addCalendarSoon(entry, true)
 	end
 
 	-- Sort Due Soon by due date, then calendar/bday before tasks, then by start time
@@ -1048,7 +1425,10 @@ local function getDailyAgendaTasks(targetDateStr)
 		-- Same type: sort by start time
 		local timeA = a.task and a.task._startTime or "00:00"
 		local timeB = b.task and b.task._startTime or "00:00"
-		return timeA < timeB
+		if timeA ~= timeB then
+			return timeA < timeB
+		end
+		return stableOrder(a, b)
 	end)
 
 	-- Sort Today items by sortOrder, then by daysUntil (for bday/ann), then by start time
@@ -1072,7 +1452,7 @@ local function getDailyAgendaTasks(targetDateStr)
 		if timeA ~= timeB then
 			return timeA < timeB
 		end
-		return false
+		return stableOrder(a, b)
 	end)
 
 	-- Build sections array
@@ -1086,8 +1466,12 @@ local function getDailyAgendaTasks(targetDateStr)
 	local year, month, day = targetDateStr:match("(%d+)-(%d+)-(%d+)")
 	local dayUnix = os.time({ year = tonumber(year), month = tonumber(month), day = tonumber(day) })
 	local humanDate = os.date("%d %B %Y - %A", dayUnix)
-	local todayLabel = isActualToday and ("Today - " .. humanDate) or humanDate
-	table.insert(sections, { name = todayLabel, items = todayItems })
+	-- Bare "Today", as org-super-agenda shows it: the date line rendered
+	-- directly above the groups already carries the date, so repeating it here
+	-- was pure duplication. Non-today pages still name their date, since for
+	-- those the header date and the page date differ.
+	local todayLabel = isActualToday and "Today" or humanDate
+	table.insert(sections, { name = todayLabel, items = withTimeGrid(todayItems, isActualToday) })
 
 	-- Overdue section: separate from Today for clarity
 	if #overdueItems > 0 then
@@ -1095,16 +1479,54 @@ local function getDailyAgendaTasks(targetDateStr)
 		table.sort(overdueItems, function(a, b)
 			local daysA = a._daysAgo or 0
 			local daysB = b._daysAgo or 0
-			return daysA > daysB
+			if daysA ~= daysB then
+				return daysA > daysB
+			end
+			return stableOrder(a, b)
 		end)
 		table.insert(sections, { name = "Overdue", items = overdueItems })
 	end
 
 	if #dueSoonItems > 0 then
-		table.insert(sections, {
-			name = "Due Soon (next " .. dueSoonDays .. " days)",
-			items = dueSoonItems,
-		})
+		-- org-super-agenda style grouping of the Due Soon window.
+		-- Groups are ORDERED and FIRST MATCH WINS: a task tagged both #uh and
+		-- #phd lands in UH only, so each item appears exactly once. Anything
+		-- unclaimed falls through to the catch-all section at the bottom.
+		-- Configure via agendaDueSoonGroups in setup(); set it to {} to get the
+		-- old single "Due Soon" section back.
+		local groups = config.config.agendaDueSoonGroups or {}
+		local claimed = {}
+
+		for _, group in ipairs(groups) do
+			local bucket = {}
+			for idx, item in ipairs(dueSoonItems) do
+				if not claimed[idx] then
+					for _, tag in ipairs((item.task and item.task.tags) or {}) do
+						if tag:lower() == tostring(group.tag):lower() then
+							table.insert(bucket, item)
+							claimed[idx] = true
+							break
+						end
+					end
+				end
+			end
+			if #bucket > 0 then
+				table.insert(sections, { name = group.name, items = bucket })
+			end
+		end
+
+		local rest = {}
+		for idx, item in ipairs(dueSoonItems) do
+			if not claimed[idx] then
+				table.insert(rest, item)
+			end
+		end
+		if #rest > 0 then
+			table.insert(sections, {
+				name = "Due Soon (next " .. dueSoonDays .. " days)",
+				items = rest,
+			})
+		end
 	end
 
 	-- Pings section: collect from peeps directories (after Due Soon)
@@ -1124,45 +1546,74 @@ local function getDailyAgendaTasks(targetDateStr)
 	return sections
 end
 
----Setup highlight groups (theme-aware)
+---Setup highlight groups.
+---
+--- Colours are lifted from the org-super-agenda view in ~/.config/emacs, read
+--- off the live faces rather than eyeballed, so the two agendas match:
+---
+---   org-super-agenda-header / org-agenda-structure  #fab387 bold   (peach)
+---   org-agenda-date / org-scheduled-today           #f9e2af        (yellow)
+---   org-agenda-date-weekend / -done / org-time-grid #a6adc8        (subtext0)
+---   org-warning / org-tag                           #89b4fa        (blue)
+---   org-agenda-current-time                         #fab387 bold   (peach)
+---   default                                         #cdd6f4        (text)
+---
+--- These are catppuccin-mocha values, matching the nano-theme-set-catppuccin-mocha
+--- call in init.el. They are set with `default = true` so an explicit
+--- `:highlight TadaAgenda*` in user config still wins.
 local function setupHighlightGroups()
-	-- Date headers: soft, pleasing color for day dividers
-	vim.api.nvim_set_hl(0, "TadaAgendaDate", { link = "Function" })
-	-- Done/Killed: muted with strikethrough
-	vim.api.nvim_set_hl(0, "TadaAgendaDone", { link = "Comment", strikethrough = true })
-	vim.api.nvim_set_hl(0, "TadaAgendaKilled", { link = "Comment", strikethrough = true })
-	-- Do dates: warning color (scheduled/upcoming)
-	vim.api.nvim_set_hl(0, "TadaAgendaDo", { link = "DiagnosticWarn" })
-	-- Due dates: alert color (deadline)
-	vim.api.nvim_set_hl(0, "TadaAgendaDue", { link = "DiagnosticError" })
-	-- Overdue: bold alert
-	vim.api.nvim_set_hl(0, "TadaAgendaOverdue", { link = "DiagnosticError", bold = true })
-	-- Tags
-	vim.api.nvim_set_hl(0, "TadaAgendaTag", { link = "Identifier" })
+	local function hl(name, spec)
+		vim.api.nvim_set_hl(0, name, vim.tbl_extend("keep", spec, { default = true }))
+	end
+
+	-- Palette (catppuccin mocha), named so the mapping above stays readable.
+	local peach, yellow, subtext0, blue, text = "#fab387", "#f9e2af", "#a6adc8", "#89b4fa", "#cdd6f4"
+
+	-- Block titles ("Day-agenda (W35):", "ToDos Week 35") -- org-agenda-structure.
+	hl("TadaAgendaHeader", { fg = peach, bold = true })
+	-- Group headers ("Today", "Overdue") -- org-super-agenda-header, same face.
+	hl("TadaAgendaSection", { fg = peach, bold = true })
+	-- Date line ("Sunday  30 August 2026") -- org-agenda-date. Not bold: the live
+	-- face reports weight=light, which is why the date reads quieter than the
+	-- block title above it.
+	hl("TadaAgendaDate", { fg = yellow })
+	-- The category column (source file basename) -- org keeps this at default fg.
+	hl("TadaAgendaCategory", { fg = text })
+	-- Done/Killed -- org-agenda-done is plain subtext0; the strikethrough is
+	-- tada's own addition and is kept, org has no equivalent.
+	hl("TadaAgendaDone", { fg = subtext0, strikethrough = true })
+	hl("TadaAgendaKilled", { fg = subtext0, strikethrough = true })
+	-- Scheduled today -- org-scheduled-today.
+	hl("TadaAgendaDo", { fg = yellow })
+	-- Deadlines and overdue -- org-warning is #89b4fa in this theme, NOT red.
+	-- That is deliberate upstream: "Get Haircut"/"Dental checkup" render blue in
+	-- the org agenda, so matching means blue here too.
+	hl("TadaAgendaDue", { fg = blue })
+	hl("TadaAgendaOverdue", { fg = blue, bold = true })
+	-- Tags, right-aligned -- org-tag.
+	hl("TadaAgendaTag", { fg = blue })
+	-- Time grid rules and the "now" line -- org-time-grid / org-agenda-current-time.
+	hl("TadaAgendaTimeGrid", { fg = subtext0 })
+	hl("TadaAgendaNow", { fg = peach, bold = true })
 	-- Wiki-style links [[link]] - uses theme's link color
 	if vim.fn.hlexists("@markup.link") == 1 then
-		vim.api.nvim_set_hl(0, "TadaAgendaLink", { link = "@markup.link" })
+		hl("TadaAgendaLink", { link = "@markup.link" })
 	else
-		vim.api.nvim_set_hl(0, "TadaAgendaLink", { link = "Underlined" })
+		hl("TadaAgendaLink", { link = "Underlined" })
 	end
-	-- Birthday 🎂 - special highlight with subtle background
-	vim.api.nvim_set_hl(0, "TadaAgendaBday", { link = "Special", bold = true })
-	-- Anniversary 🎉 - special highlight with subtle background
-	vim.api.nvim_set_hl(0, "TadaAgendaAnn", { link = "Special", bold = true })
-	-- Birthday/Anniversary warnings (upcoming, not yet due) - muted grey, italic
-	vim.api.nvim_set_hl(0, "TadaAgendaBdayWarn", { link = "Comment", italic = true })
-	vim.api.nvim_set_hl(0, "TadaAgendaAnnWarn", { link = "Comment", italic = true })
-	-- Calendar events 📅
-	vim.api.nvim_set_hl(0, "TadaAgendaCalendar", { link = "String" })
-	-- Ping items 📞
-	vim.api.nvim_set_hl(0, "TadaAgendaPing", { link = "DiagnosticInfo" })
-	vim.api.nvim_set_hl(0, "TadaAgendaPingOverdue", { link = "DiagnosticError", bold = true })
-	-- Section headers for super-agenda daily view
-	vim.api.nvim_set_hl(0, "TadaAgendaSection", { link = "Type", bold = true })
-	-- Help line
-	vim.api.nvim_set_hl(0, "TadaAgendaHelp", { link = "Comment" })
-	-- Header
-	vim.api.nvim_set_hl(0, "TadaAgendaHeader", { link = "Title" })
+	-- Birthdays / anniversaries. Org shows these as ordinary entries; the emoji
+	-- carries the signal, so they take default fg rather than a Special colour.
+	hl("TadaAgendaBday", { fg = text })
+	hl("TadaAgendaAnn", { fg = text })
+	hl("TadaAgendaBdayWarn", { fg = subtext0, italic = true })
+	hl("TadaAgendaAnnWarn", { fg = subtext0, italic = true })
+	-- Calendar events
+	hl("TadaAgendaCalendar", { fg = text })
+	-- Ping items
+	hl("TadaAgendaPing", { fg = blue })
+	hl("TadaAgendaPingOverdue", { fg = blue, bold = true })
+	-- Collapsed-section counts and "(empty)" -- quiet, like org's own filler.
+	hl("TadaAgendaHelp", { fg = subtext0 })
 	-- Inline markdown
 	vim.api.nvim_set_hl(0, "TadaMarkdownBold", { bold = true })
 	vim.api.nvim_set_hl(0, "TadaMarkdownItalic", { italic = true })
@@ -1297,6 +1748,46 @@ end
 ---Apply highlights to buffer content using extmarks
 ---@param buf number Buffer handle
 ---@param lines table Array of rendered lines
+-- Right-flush tag column, org-super-agenda style -----------------------------
+-- Tags are pulled out of the item text and shown flush right, sorted, as
+-- :tag1:tag2:. Rendered as right_align virtual text rather than by padding the
+-- line, so it stays glued to the window edge when the float is resized and does
+-- not disturb the highlight offsets applyHighlights() computes.
+local tagNs = vim.api.nvim_create_namespace("tada_agenda_tags")
+
+---Strip inline #tags from rendered lines; collect them per line.
+---MUTATES `lines`. Returns { [lnum] = ":a:b:" }.
+local function extractTagColumn(lines, itemMap)
+	local byLine = {}
+	for lnum, info in pairs(itemMap or {}) do
+		local tags = info and info.task and info.task.tags
+		if tags and #tags > 0 and lines[lnum] then
+			local sorted = {}
+			for _, t in ipairs(tags) do
+				table.insert(sorted, t)
+			end
+			table.sort(sorted)
+			local text = lines[lnum]
+			for _, t in ipairs(sorted) do
+				text = text:gsub("%s*#" .. vim.pesc(t) .. "%f[%W]", "")
+			end
+			lines[lnum] = (text:gsub("%s+$", ""))
+			byLine[lnum] = ":" .. table.concat(sorted, ":") .. ":"
+		end
+	end
+	return byLine
+end
+
+local function renderTagColumn(buf, byLine)
+	vim.api.nvim_buf_clear_namespace(buf, tagNs, 0, -1)
+	for lnum, str in pairs(byLine) do
+		pcall(vim.api.nvim_buf_set_extmark, buf, tagNs, lnum - 1, 0, {
+			virt_text = { { str, "TadaAgendaTag" } },
+			virt_text_pos = "right_align",
+		})
+	end
+end
+
 local function applyHighlights(buf, lines)
 	-- Clear previous highlights
 	vim.api.nvim_buf_clear_namespace(buf, ns_id, 0, -1)
@@ -1304,105 +1795,101 @@ local function applyHighlights(buf, lines)
 	for i, line in ipairs(lines) do
 		local row = i - 1 -- 0-indexed
 
-		-- Header line (first line)
-		if line:match("^Agenda") then
-			vim.api.nvim_buf_set_extmark(buf, ns_id, row, 0, {
+		-- Item lines render as: two-space indent, a CATEGORY_WIDTH-wide category
+		-- column, then the display text. The patterns below are written against
+		-- the display text, so match on `body` -- otherwise adding the category
+		-- column silently kills every "^  <glyph>" pattern in this dispatcher.
+		-- `bodyStart` is also where colour begins: org leaves the category at
+		-- default fg and colours only the entry itself.
+		local isItem = lineItemMap[i] ~= nil
+		local bodyStart = isItem and (2 + CATEGORY_WIDTH) or 0
+		local body = isItem and ("  " .. line:sub(bodyStart + 1)) or line
+
+		local function mark(group)
+			vim.api.nvim_buf_set_extmark(buf, ns_id, row, bodyStart, {
 				end_col = #line,
-				hl_group = "TadaAgendaHeader",
+				hl_group = group,
 			})
-		-- Help line
-		elseif line:match("^S%-") or line:match("^h/l:") then
-			vim.api.nvim_buf_set_extmark(buf, ns_id, row, 0, {
-				end_col = #line,
-				hl_group = "TadaAgendaHelp",
-			})
-		-- Section headers for daily super-agenda: --- Section Name ---
-		elseif line:match("^%-%-%- .+ %-%-%-$") then
-			vim.api.nvim_buf_set_extmark(buf, ns_id, row, 0, {
-				end_col = #line,
-				hl_group = "TadaAgendaSection",
-			})
-		-- Empty section placeholder
-		elseif line:match("^  %(empty%)$") then
-			vim.api.nvim_buf_set_extmark(buf, ns_id, row, 0, {
-				end_col = #line,
-				hl_group = "TadaAgendaHelp",
-			})
+			if isItem then
+				vim.api.nvim_buf_set_extmark(buf, ns_id, row, 2, {
+					end_col = bodyStart,
+					hl_group = "TadaAgendaCategory",
+				})
+			end
+		end
+
+		-- Block title: "Day-agenda (W35):" / "Week-agenda (7d), page 0"
+		if body:match("^%a[%w%-]*%-agenda") then
+			mark("TadaAgendaHeader")
+		-- Date line under the block title: "Sunday      30 August 2026"
+		elseif row == 1 and body:match("^%a+%s+%d+ %a+ %d%d%d%d$") then
+			mark("TadaAgendaDate")
+		-- Group header: two-space indent, bare name (org-super-agenda-header).
+		-- Matched via sectionLineMap rather than by shape -- a group called
+		-- "Due Soon" is indistinguishable from a wrapped task line by regex.
+		elseif sectionLineMap[i] then
+			-- collapsed header: the trailing "(N items)" stays quiet, like org filler
+			local countAt = line:find("   %(%d+ items?%)$")
+			if countAt then
+				vim.api.nvim_buf_set_extmark(buf, ns_id, row, 0, { end_col = countAt - 1, hl_group = "TadaAgendaSection" })
+				vim.api.nvim_buf_set_extmark(buf, ns_id, row, countAt - 1, { end_col = #line, hl_group = "TadaAgendaHelp" })
+			else
+				mark("TadaAgendaSection")
+			end
+		-- Time grid: the "now" rule, then the plain hourly rules. Matched before
+		-- the entry patterns because a grid row has no category and would
+		-- otherwise fall through to the generic branches.
+		elseif body:match("^%s*%d+:%d%d%.%.%.%.%.%. now") then
+			mark("TadaAgendaNow")
+		elseif body:match("^%s*%d+:%d%d%.%.%.%.%.%. %-%-%-") then
+			mark("TadaAgendaTimeGrid")
+		-- Collapsed-section count / empty placeholder
+		elseif body:match("^%s*%(%d+ items%)$") or body:match("^%s*%(empty%)$") then
+			mark("TadaAgendaHelp")
 		-- Date divider lines
-		elseif line:match("^- ") then
-			vim.api.nvim_buf_set_extmark(buf, ns_id, row, 0, {
-				end_col = #line,
-				hl_group = "TadaAgendaDate",
-			})
+		elseif body:match("^- ") then
+			mark("TadaAgendaDate")
 		-- Birthday 🎂 warning (upcoming, "in Xd") - yellow/warning color
-		elseif line:match("^  🎂") and line:match(" in %d+d ") then
-			vim.api.nvim_buf_set_extmark(buf, ns_id, row, 0, {
-				end_col = #line,
-				hl_group = "TadaAgendaBdayWarn",
-			})
+		elseif body:match("^  🎂") and body:match(" in %d+d ") then
+			mark("TadaAgendaBdayWarn")
 		-- Birthday 🎂 actual date - special highlight
-		elseif line:match("^  🎂") then
-			vim.api.nvim_buf_set_extmark(buf, ns_id, row, 0, {
-				end_col = #line,
-				hl_group = "TadaAgendaBday",
-			})
+		elseif body:match("^  🎂") then
+			mark("TadaAgendaBday")
 		-- Anniversary 🎉 warning (upcoming, "in Xd") - yellow/warning color
-		elseif line:match("^  🎉") and line:match(" in %d+d ") then
-			vim.api.nvim_buf_set_extmark(buf, ns_id, row, 0, {
-				end_col = #line,
-				hl_group = "TadaAgendaAnnWarn",
-			})
+		elseif body:match("^  🎉") and body:match(" in %d+d ") then
+			mark("TadaAgendaAnnWarn")
 		-- Anniversary 🎉 actual date - special highlight
-		elseif line:match("^  🎉") then
-			vim.api.nvim_buf_set_extmark(buf, ns_id, row, 0, {
-				end_col = #line,
-				hl_group = "TadaAgendaAnn",
-			})
+		elseif body:match("^  🎉") then
+			mark("TadaAgendaAnn")
 		-- Calendar events 📅 - full line green highlight
-		elseif line:match("^  📅") then
-			vim.api.nvim_buf_set_extmark(buf, ns_id, row, 0, {
-				end_col = #line,
-				hl_group = "TadaAgendaCalendar",
-			})
+		elseif body:match("^  📅") then
+			mark("TadaAgendaCalendar")
 		-- Ping items 📞 - overdue vs current
-		elseif line:match("^  📞") and line:match("overdue") then
-			vim.api.nvim_buf_set_extmark(buf, ns_id, row, 0, {
-				end_col = #line,
-				hl_group = "TadaAgendaPingOverdue",
-			})
-		elseif line:match("^  📞") then
-			vim.api.nvim_buf_set_extmark(buf, ns_id, row, 0, {
-				end_col = #line,
-				hl_group = "TadaAgendaPing",
-			})
+		elseif body:match("^  📞") and body:match("overdue") then
+			mark("TadaAgendaPingOverdue")
+		elseif body:match("^  📞") then
+			mark("TadaAgendaPing")
 		-- Done tasks - full line strikethrough
-		elseif line:match("^  DONE:") or line:match("^  Done:") then
-			vim.api.nvim_buf_set_extmark(buf, ns_id, row, 0, {
-				end_col = #line,
-				hl_group = "TadaAgendaDone",
-			})
+		elseif body:match("^  DONE:") or body:match("^  Done:") then
+			mark("TadaAgendaDone")
 		-- Killed tasks - full line strikethrough
-		elseif line:match("^  KILLED:") or line:match("^  Killed:") then
-			vim.api.nvim_buf_set_extmark(buf, ns_id, row, 0, {
-				end_col = #line,
-				hl_group = "TadaAgendaKilled",
-			})
-		-- Overdue tasks - full line alert (pattern: "X d. ago: " prefix)
-		elseif line:match("^  %d+ d%. ago:") then
-			vim.api.nvim_buf_set_extmark(buf, ns_id, row, 0, {
-				end_col = #line,
-				hl_group = "TadaAgendaOverdue",
-			})
+		elseif body:match("^  KILLED:") or body:match("^  Killed:") then
+			mark("TadaAgendaKilled")
+		-- Overdue tasks - full line alert. The date column is right-aligned, so
+		-- the prefix carries a variable number of leading spaces (" 5 d. ago:" vs
+		-- "16 d. ago:") -- anchoring on "^  " silently dropped single-digit days.
+		elseif body:match("^%s*%d+ d%. ago:") then
+			mark("TadaAgendaOverdue")
 		-- DO:/Do: tasks - highlight the prefix
-		elseif line:match("^  DO:") or line:match("^  %d%d:%d%d") or line:match(" Do: ") then
+		elseif body:match("^%s*DO:") or body:match("^%s*%d%d:%d%d") or body:match(" Do: ") then
 			local start_col = line:find("DO:") or line:find("Do:")
 			if start_col then
-				local prefix_len = line:match("^  DO:") and 3 or 3
+				local prefix_len = body:match("^  DO:") and 3 or 3
 				vim.api.nvim_buf_set_extmark(buf, ns_id, row, start_col - 1, {
 					end_col = start_col - 1 + prefix_len,
 					hl_group = "TadaAgendaDo",
 				})
-			elseif line:match("^  %d%d:%d%d") then
+			elseif body:match("^  %d%d:%d%d") then
 				-- Time prefix for timed @do tasks
 				vim.api.nvim_buf_set_extmark(buf, ns_id, row, 2, {
 					end_col = 7,
@@ -1410,10 +1897,10 @@ local function applyHighlights(buf, lines)
 				})
 			end
 		-- DUE:/Due: tasks - highlight the prefix
-		elseif line:match("^  DUE:") or line:match(" Due: ") then
+		elseif body:match("^%s*DUE:") or body:match(" Due: ") then
 			local start_col = line:find("DUE:") or line:find("Due:")
 			if start_col then
-				local prefix_len = line:match("^  DUE:") and 4 or 4
+				local prefix_len = body:match("^  DUE:") and 4 or 4
 				vim.api.nvim_buf_set_extmark(buf, ns_id, row, start_col - 1, {
 					end_col = start_col - 1 + prefix_len,
 					hl_group = "TadaAgendaDue",
@@ -1422,7 +1909,7 @@ local function applyHighlights(buf, lines)
 		end
 
 		-- Highlight #tags on any line (except done/killed which are already fully styled)
-		if not line:match("^  DONE:") and not line:match("^  Done:") and not line:match("^  KILLED:") and not line:match("^  Killed:") then
+		if not body:match("^  DONE:") and not body:match("^  Done:") and not body:match("^  KILLED:") and not body:match("^  Killed:") then
 			for tag_match in line:gmatch("#[%w_-]+") do
 				local start_col = line:find(tag_match, 1, true)
 				if start_col then
@@ -1462,15 +1949,15 @@ local function applyHighlights(buf, lines)
 		-- Apply inline markdown (bold, italic, strikethrough) on task lines
 		-- Skip fully-styled lines (done, killed, overdue, headers, help)
 		if
-			not line:match("^  DONE:")
-			and not line:match("^  Done:")
-			and not line:match("^  KILLED:")
-			and not line:match("^  Killed:")
-			and not line:match("^  %d+ d%. ago:")
-			and not line:match("^Agenda")
-			and not line:match("^S%-")
-			and not line:match("^- ")
-			and line:match("^  ")
+			not body:match("^  DONE:")
+			and not body:match("^  Done:")
+			and not body:match("^  KILLED:")
+			and not body:match("^  Killed:")
+			and not body:match("^  %d+ d%. ago:")
+			and not body:match("^Agenda")
+			and not body:match("^S%-")
+			and not body:match("^- ")
+			and body:match("^  ")
 		then
 			applyInlineMarkdown(buf, ns_id, row, line)
 		end
@@ -1517,26 +2004,37 @@ local function renderFromSections(sections, headerLines)
 
 		currentLine = currentLine + 1
 		local isCollapsed = collapsedSections[section.name]
-		local foldIndicator = isCollapsed and "▶" or "▼"
-		table.insert(renderLines, "--- " .. foldIndicator .. " " .. section.name .. " ---")
+		-- Org draws group headers as a bare indented name -- no rule, no glyph
+		-- (org-agenda-block-separator is "" in init.el). The fold arrow appears
+		-- only when collapsed, so the expanded view matches org exactly while the
+		-- fold state stays discoverable. <Tab> still folds either way.
+		-- A collapsed section carries its count on the header line itself, so a
+		-- fold costs one line rather than two.
+		local n = #section.items
+		table.insert(renderLines, isCollapsed
+			and ("  ▶ " .. section.name .. "   (" .. n .. (n == 1 and " item)" or " items)"))
+			or ("  " .. section.name))
 		sectionLineMap[currentLine] = section.name
 
 		if isCollapsed then
-			currentLine = currentLine + 1
-			table.insert(renderLines, "  (" .. #section.items .. " items)")
+			-- count already on the header line
 		elseif #section.items == 0 then
 			currentLine = currentLine + 1
-			table.insert(renderLines, "  (empty)")
+			table.insert(renderLines, CATEGORY_PAD .. "(empty)")
 		else
 			for _, taskInfo in ipairs(section.items) do
 				currentLine = currentLine + 1
-				lineItemMap[currentLine] = {
-					filePath = taskInfo.filePath,
-					lineNum = taskInfo.lineNum,
-					task = taskInfo.task,
-					type = taskInfo.type,
-				}
-				table.insert(renderLines, "  " .. taskInfo.display)
+				-- Time-grid rules are scenery, not entries: leaving them out of
+				-- lineItemMap keeps <CR>, gf and the task actions from firing on them.
+				if not taskInfo.isGrid then
+					lineItemMap[currentLine] = {
+						filePath = taskInfo.filePath,
+						lineNum = taskInfo.lineNum,
+						task = taskInfo.task,
+						type = taskInfo.type,
+					}
+				end
+				table.insert(renderLines, "  " .. categoryColumn(taskInfo.filePath) .. taskInfo.display)
 			end
 		end
 	end
@@ -1556,10 +2054,13 @@ local function rerenderFromCache()
 
 	local renderLines = renderFromSections(cachedSections, cachedViewState.headerLines)
 
+	local tagColumn = extractTagColumn(renderLines, lineItemMap)
+
 	vim.api.nvim_buf_set_option(agendaBuf, "readonly", false)
 	vim.api.nvim_buf_set_option(agendaBuf, "modifiable", true)
 	vim.api.nvim_buf_set_lines(agendaBuf, 0, -1, false, renderLines)
 	applyHighlights(agendaBuf, renderLines)
+	renderTagColumn(agendaBuf, tagColumn)
 	vim.api.nvim_buf_set_option(agendaBuf, "modifiable", false)
 	vim.api.nvim_buf_set_option(agendaBuf, "readonly", true)
 	vim.api.nvim_buf_set_option(agendaBuf, "modified", false)
@@ -1582,11 +2083,23 @@ local function renderAgenda(createNew)
 		vim.api.nvim_buf_set_option(agendaBuf, "buftype", "nofile")
 		vim.api.nvim_buf_set_option(agendaBuf, "bufhidden", "wipe")
 
-		-- Calculate floating window size (80% of screen, like Telescope)
-		local width = math.floor(vim.o.columns * 0.8)
-		local height = math.floor(vim.o.lines * 0.8)
-		local row = math.floor((vim.o.lines - height) / 2)
-		local col = math.floor((vim.o.columns - width) / 2)
+		-- Geometry. Defaults to (near) full screen: org-agenda takes the whole
+		-- window, and the old 80%x80% float wasted a lot of room. Tunable from
+		-- setup() via agendaWidth / agendaHeight (fractions of the screen) and
+		-- agendaBorder. At 1.0 this runs from the top row down to just above the
+		-- statusline, leaving the cmdline clear.
+		local wfrac = config.config.agendaWidth or 1.0
+		local hfrac = config.config.agendaHeight or 1.0
+		local border = config.config.agendaBorder or "rounded"
+		local borderRows = border ~= "none" and 2 or 0
+		local borderCols = border ~= "none" and 2 or 0
+
+		-- Rows the float may use: everything except the cmdline and the statusline.
+		local availRows = vim.o.lines - vim.o.cmdheight - 1
+		local height = math.max(1, math.floor(availRows * hfrac) - borderRows)
+		local width = math.max(20, math.floor(vim.o.columns * wfrac) - borderCols)
+		local row = math.max(0, math.floor((availRows - (height + borderRows)) / 2))
+		local col = math.max(0, math.floor((vim.o.columns - (width + borderCols)) / 2))
 
 		-- Create floating window
 		agendaWin = vim.api.nvim_open_win(agendaBuf, true, {
@@ -1596,7 +2109,7 @@ local function renderAgenda(createNew)
 			row = row,
 			col = col,
 			style = "minimal",
-			border = "rounded",
+			border = border,
 			title = " Agenda ",
 			title_pos = "center",
 		})
@@ -1643,9 +2156,13 @@ local function renderAgenda(createNew)
 		local targetDateStr = os.date("%Y-%m-%d", targetUnix)
 
 		local sections = getDailyAgendaTasks(targetDateStr)
+		-- Org's header: a block title, then a left-aligned date line, then a blank.
+		-- No keybinding cheat-sheet -- org shows none, and it was the single
+		-- biggest visual difference from the org-super-agenda view. The keys are
+		-- unchanged and still listed by `g?`/which-key.
 		local headerLines = {
-			"Agenda (Daily)" .. filterStr,
-			"S-←/→:day  +/-:shift  ]/[:week  d:done  l:log  L:logs  r:refresh  gf:link  <CR>:goto  Q:close",
+			os.date("Day-agenda (W%V):", targetUnix) .. filterStr,
+			formatAgendaDate(targetUnix),
 			"",
 		}
 
@@ -1673,9 +2190,18 @@ local function renderAgenda(createNew)
 		if viewMode == "page" then
 			numDaysDisplay = config.config.agendaViewPageItems
 		end
-		table.insert(renderLines, "Agenda (" .. viewModeStr .. ": " .. numDaysDisplay .. "d) - Page " .. relativePage .. filterStr)
-		table.insert(renderLines, "S-←/→:page  +/-:day  ]/[:week  d:done  l:log  L:logs  r:refresh  gf:link  <CR>:goto  Q:close")
+		table.insert(
+			renderLines,
+			viewModeStr .. "-agenda (" .. numDaysDisplay .. "d), page " .. relativePage .. filterStr
+		)
 		table.insert(renderLines, "")
+
+		-- Was missing entirely, so `currentLine` resolved to a nil GLOBAL and the
+		-- first `currentLine + 1` below threw -- TadaAgendaWeek/Month/Page were
+		-- dead. The daily path has the equivalent (local currentLine =
+		-- #headerLines) inside renderFromSections. Three header lines are pushed
+		-- above, so start from #renderLines.
+		local currentLine = #renderLines
 
 		local isFirstDate = true
 		for _, dateStr in ipairs(sortedDates) do
@@ -1696,14 +2222,19 @@ local function renderAgenda(createNew)
 				table.insert(renderLines, "- " .. humanDate)
 			end
 
-			for _, taskInfo in ipairs(dayTasks[dateStr]) do
+			-- Same time grid as the day view, per day. `require-timed` still
+			-- applies, so days with nothing clocked stay a plain list and a month
+			-- view does not turn into 30 screens of empty rules.
+			for _, taskInfo in ipairs(withTimeGrid(dayTasks[dateStr], dateStr == currentDateStr)) do
 				currentLine = currentLine + 1
-				lineItemMap[currentLine] = {
-					filePath = taskInfo.filePath,
-					lineNum = taskInfo.lineNum,
-					task = taskInfo.task,
-				}
-				table.insert(renderLines, "  " .. taskInfo.display)
+				if not taskInfo.isGrid then
+					lineItemMap[currentLine] = {
+						filePath = taskInfo.filePath,
+						lineNum = taskInfo.lineNum,
+						task = taskInfo.task,
+					}
+				end
+				table.insert(renderLines, "  " .. categoryColumn(taskInfo.filePath) .. taskInfo.display)
 			end
 		end
 	end
@@ -1711,12 +2242,17 @@ local function renderAgenda(createNew)
 	-- Set buffer content. Clear readonly first: on a re-render the buffer is
 	-- still flagged readonly from the previous pass, and nvim_buf_set_lines
 	-- warns with "W10: Changing a readonly file" even though modifiable is on.
+	-- Pull tags out of the text before writing, so highlight offsets are
+	-- computed against the final (tag-free) lines.
+	local tagColumn = extractTagColumn(renderLines, lineItemMap)
+
 	vim.api.nvim_buf_set_option(agendaBuf, "readonly", false)
 	vim.api.nvim_buf_set_option(agendaBuf, "modifiable", true)
 	vim.api.nvim_buf_set_lines(agendaBuf, 0, -1, false, renderLines)
 
 	-- Apply highlights to the buffer content
 	applyHighlights(agendaBuf, renderLines)
+	renderTagColumn(agendaBuf, tagColumn)
 
 	vim.api.nvim_buf_set_option(agendaBuf, "modifiable", false)
 	vim.api.nvim_buf_set_option(agendaBuf, "readonly", true)
@@ -1727,26 +2263,67 @@ local function renderAgenda(createNew)
 	-- Setup keymaps
 	local opts = { buffer = agendaBuf, noremap = true, silent = true, nowait = true }
 
-	-- Page navigation (Shift+Arrow)
-	vim.keymap.set("n", "<S-Right>", function()
-		relativePage = relativePage + 1
-		renderAgenda()
-	end, opts)
-
-	vim.keymap.set("n", "<S-Left>", function()
-		relativePage = relativePage - 1
-		renderAgenda()
-	end, opts)
 
 	-- Date shifting on task lines
+	-- Org-style live date overlay -------------------------------------------
+	-- After +/- over an agenda item we do NOT re-render immediately.
+	-- The item stays where it is and the new date is shown as virtual text,
+	-- exactly like org-agenda's "=> <2026-08-25 Tue +1y -8d>". The agenda is
+	-- re-sorted only once the cursor leaves the line.
+	local shiftNs = vim.api.nvim_create_namespace("tada_agenda_shift")
+	local shiftLine = nil
+
+	---Read back the @do()/@due() now stored on the source line.
+	---@return string|nil display text, e.g. "=> @due(2026-08-25 +1y -8d)  Tue"
+	local function shiftOverlayText(filePath, lineNum)
+		local fileLines = common.readFileLines(filePath)
+		local line = fileLines and fileLines[lineNum]
+		if not line then
+			return nil
+		end
+		local kind, content = "do", line:match("@do%(([^%)]+)%)")
+		if not content then
+			kind, content = "due", line:match("@due%(([^%)]+)%)")
+		end
+		if not content then
+			return nil
+		end
+		local y, m, d = content:match("^(%d%d%d%d)-(%d%d)-(%d%d)")
+		local weekday = ""
+		if y then
+			weekday = "  "
+				.. os.date("%a", os.time({ year = tonumber(y), month = tonumber(m), day = tonumber(d), hour = 12 }))
+		end
+		return string.format("=> @%s(%s)%s", kind, content, weekday)
+	end
+
+	local function clearShiftOverlay()
+		if agendaBuf and vim.api.nvim_buf_is_valid(agendaBuf) then
+			vim.api.nvim_buf_clear_namespace(agendaBuf, shiftNs, 0, -1)
+		end
+		shiftLine = nil
+	end
+
+	local function showShiftOverlay(lnum, filePath, lineNum)
+		local text = shiftOverlayText(filePath, lineNum)
+		if not text then
+			return
+		end
+		vim.api.nvim_buf_clear_namespace(agendaBuf, shiftNs, 0, -1)
+		vim.api.nvim_buf_set_extmark(agendaBuf, shiftNs, lnum - 1, 0, {
+			virt_text = { { "   " .. text, "DiagnosticHint" } },
+			virt_text_pos = "eol",
+		})
+		shiftLine = lnum
+	end
+
 	local function shiftTaskDate(days)
 		local cursorLine = vim.api.nvim_win_get_cursor(0)[1]
 		if lineItemMap[cursorLine] then
 			local taskInfo = lineItemMap[cursorLine]
 			local success = false
 			if taskInfo.type == "ping" then
-				-- For pings, convert day-based shifts to week-based:
-				-- +/- (1 day) -> 1 week, ]/[ (1 week) -> 4 weeks.
+				-- Pings move in weeks, not days: +/- is one week.
 				local weeks
 				if math.abs(days) >= 7 then
 					weeks = days > 0 and 4 or -4
@@ -1754,8 +2331,6 @@ local function renderAgenda(createNew)
 					weeks = days > 0 and 1 or -1
 				end
 				success = pingparser.shiftPingWeek(taskInfo.filePath, taskInfo.lineNum, weeks)
-			elseif taskInfo.task and taskInfo.task.status == "calendar" then
-				success = calparser.shiftEventDate(taskInfo.filePath, taskInfo.lineNum, days)
 			else
 				local taskActions = require("tada.actions")
 				success = taskActions.shiftDateInFile(taskInfo.filePath, taskInfo.lineNum, days)
@@ -1769,29 +2344,94 @@ local function renderAgenda(createNew)
 						vim.cmd("edit!")
 					end)
 				end
-				renderAgenda()
+				-- Deliberately NOT re-rendering here. org-agenda leaves the item
+				-- in place and shows the new stamp as an overlay; the list is
+				-- re-sorted only when you leave the line (see CursorMoved below).
+				showShiftOverlay(cursorLine, taskInfo.filePath, taskInfo.lineNum)
 				vim.api.nvim_win_set_cursor(0, { cursorLine, 0 })
 			end
 		else
-			print("No task on this line")
+			-- Not on an agenda item: page the view instead. relativePage is
+			-- multiplied by the view's own span, so this is +/- one day in daily
+			-- view, one week in week view, one month in month view.
+			clearShiftOverlay()
+			relativePage = relativePage + (days > 0 and 1 or -1)
+			renderAgenda()
 		end
 	end
 
-	-- +/- for day shifts
-	vim.keymap.set("n", "+", function()
-		shiftTaskDate(1)
-	end, opts)
+	-- Movement and date editing are split by key shape, which is the ergonomic
+	-- half of this: the unshifted pair pages the view, the shifted pair edits the
+	-- thing under the cursor. (These were the other way round until 2026-08-30.)
+	--
+	-- -/+ : page the view back / forward by one unit -- a day in daily view, a
+	--       week in week view, a month in month view.
+	local function pageBy(units)
+		clearShiftOverlay()
+		relativePage = relativePage + units
+		renderAgenda()
+	end
 	vim.keymap.set("n", "-", function()
-		shiftTaskDate(-1)
+		pageBy(-1)
+	end, opts)
+	vim.keymap.set("n", "+", function()
+		pageBy(1)
 	end, opts)
 
-	-- ]/[ for week shifts
-	vim.keymap.set("n", "]", function()
-		shiftTaskDate(7)
+	-- S-Left / S-Right : nudge the date on the item under the cursor, with the
+	-- live overlay. Off an item they still page, so the keys never feel dead.
+	vim.keymap.set("n", "<S-Left>", function()
+		shiftTaskDate(-1)
 	end, opts)
-	vim.keymap.set("n", "[", function()
-		shiftTaskDate(-7)
+	vim.keymap.set("n", "<S-Right>", function()
+		shiftTaskDate(1)
 	end, opts)
+
+	-- "." : move the item under the cursor to today, as org's `org-agenda-goto-today'
+	-- shorthand does for the view. Time, timezone, repeater and warning survive.
+	vim.keymap.set("n", ".", function()
+		local cursorLine = vim.api.nvim_win_get_cursor(0)[1]
+		local taskInfo = lineItemMap[cursorLine]
+		if not taskInfo then
+			-- Off an item "." means org's other sense: jump the view back to today.
+			clearShiftOverlay()
+			relativePage = 0
+			renderAgenda()
+			return
+		end
+		if taskInfo.type == "ping" then
+			print("Ping items move in weeks -- use <leader>tt to set the week")
+			return
+		end
+		if require("tada.actions").setDateInFileToToday(taskInfo.filePath, taskInfo.lineNum) then
+			local bufnr = vim.fn.bufnr(taskInfo.filePath)
+			if bufnr ~= -1 and vim.api.nvim_buf_is_loaded(bufnr) then
+				vim.fn.bufload(bufnr)
+				vim.api.nvim_buf_call(bufnr, function()
+					vim.cmd("edit!")
+				end)
+			end
+			showShiftOverlay(cursorLine, taskInfo.filePath, taskInfo.lineNum)
+			vim.api.nvim_win_set_cursor(0, { cursorLine, 0 })
+		end
+	end, opts)
+
+	-- ]/[ (task +/- 7 days) removed 2026-08-24 -- org has no such binding and
+	-- the week-jump belongs to view paging, not to item editing.
+
+	-- Leaving the line commits the visual state: drop the overlay and re-sort.
+	vim.api.nvim_create_autocmd("CursorMoved", {
+		buffer = agendaBuf,
+		callback = function()
+			if not shiftLine then
+				return
+			end
+			if vim.api.nvim_win_get_cursor(0)[1] ~= shiftLine then
+				clearShiftOverlay()
+				renderAgenda()
+			end
+		end,
+	})
 
 	-- Refresh
 	vim.keymap.set("n", "r", function()
@@ -2034,6 +2674,75 @@ local function renderAgenda(createNew)
 	end, opts)
 
 	-- Keybindings for done/kill
+	-- View switching. `d` is long-taken by "done", so daily gets `D` plus org's
+	-- `v` prefix (v d / v w / v m). Without one of these there was no way back to
+	-- the day view once `w` or `m` had been pressed.
+	vim.keymap.set("n", "D", function()
+		agenda.openWithMode("daily")
+	end, vim.tbl_extend("force", opts, { desc = "Tada: day view" }))
+	vim.keymap.set("n", "vd", function()
+		agenda.openWithMode("daily")
+	end, vim.tbl_extend("force", opts, { desc = "Tada: day view" }))
+	vim.keymap.set("n", "vw", function()
+		agenda.openWithMode("week")
+	end, vim.tbl_extend("force", opts, { desc = "Tada: week view" }))
+	vim.keymap.set("n", "vm", function()
+		agenda.openWithMode("month")
+	end, vim.tbl_extend("force", opts, { desc = "Tada: month view" }))
+
+	-- Key help. The agenda used to carry a cheat-sheet line under its title;
+	-- that was dropped to match org's header, so the keys live behind `?` now --
+	-- which is also where org-agenda puts them.
+	local function showKeyHelp()
+		-- ONLY keys this plugin binds in the agenda buffer. Deliberately does not
+		-- list n/p, w/m, ., x/k or t: those come from a user's own config layering
+		-- org-style names over these maps, so documenting them here would be wrong
+		-- for anyone without that config.
+		local lines = {
+			" Tada agenda keys",
+			"",
+			" views    D  day       v d / v w / v m   day / week / month",
+			" move     - / +              page the view back / forward",
+			" dates    S-Left / S-Right   shift the date on the item under the cursor",
+			"          .                  move that item to today (view to today if off an item)",
+			" task     d  done            <leader>td  done      <leader>tk  cancel",
+			" ping     <leader>tt         set ping week (ping items only)",
+			" notes    l  add log         L  view logs",
+			" open     <CR>  goto         gf  follow link       <leader>zl  follow link",
+			" view     <Tab>  fold section          r  refresh",
+			" close    Q  or  <Esc>",
+			"",
+			" (q / <Esc> closes this help)",
+		}
+		local width = 0
+		for _, l in ipairs(lines) do
+			width = math.max(width, vim.fn.strdisplaywidth(l))
+		end
+		local hbuf = vim.api.nvim_create_buf(false, true)
+		vim.api.nvim_buf_set_lines(hbuf, 0, -1, false, lines)
+		vim.bo[hbuf].modifiable = false
+		local hwin = vim.api.nvim_open_win(hbuf, true, {
+			relative = "editor",
+			width = width + 2,
+			height = #lines,
+			row = math.max(0, math.floor((vim.o.lines - #lines) / 2) - 1),
+			col = math.max(0, math.floor((vim.o.columns - width) / 2)),
+			style = "minimal",
+			border = "rounded",
+			title = " Keys ",
+			title_pos = "center",
+		})
+		for _, key in ipairs({ "q", "<Esc>", "?" }) do
+			vim.keymap.set("n", key, function()
+				if vim.api.nvim_win_is_valid(hwin) then
+					vim.api.nvim_win_close(hwin, true)
+				end
+			end, { buffer = hbuf, nowait = true, silent = true })
+		end
+	end
+	vim.keymap.set("n", "?", showKeyHelp, vim.tbl_extend("force", opts, { desc = "Tada: key help" }))
+	vim.keymap.set("n", "g?", showKeyHelp, vim.tbl_extend("force", opts, { desc = "Tada: key help" }))
+
 	vim.keymap.set("n", "d", markTaskDone, opts)
 	vim.keymap.set("n", "<leader>td", markTaskDone, opts)
 	vim.keymap.set("n", "<leader>tk", markTaskKill, opts)
@@ -2114,17 +2823,21 @@ end
 agenda.openWithMode = function(mode)
 	filterTags = {}
 	relativePage = 0
-	if mode == "d" then
-		viewMode = "daily"
-	else
-		viewMode = mode or "daily"
-	end
+	-- The commands pass single letters ("w", "m"), but viewDays is keyed by the
+	-- full names (week = 7, month = 30). Only "d" was being translated, so "w"
+	-- and "m" fell through to agendaViewPageItems and BOTH rendered 14 days.
+	local MODES = { d = "daily", w = "week", m = "month", q = "quarter", p = "page" }
+	viewMode = MODES[mode] or mode or "daily"
 	renderAgenda(true) -- Create new buffer
 end
 
 -- Expose internal functions for testing
+agenda._withTimeGrid = withTimeGrid
+agenda._itemTimeMinutes = itemTimeMinutes
 agenda._collectBdayAnnForDate = collectBdayAnnForDate
 agenda._getDailyAgendaTasks = getDailyAgendaTasks
+agenda._getAgendaTasks = getAgendaTasks
+agenda._collectCalendarItems = collectCalendarItems
 agenda._isExpiredByKill = isExpiredByKill
 
 return agenda
