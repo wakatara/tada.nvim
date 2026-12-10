@@ -12,7 +12,7 @@ local config = require("tada.config")
 -- A small vault in a temp dir. Dates are in 2030 so nothing collides with the
 -- real today (dateless tasks and overdue logic key off the real date).
 local vault = vim.fn.tempname()
-local logsDir = vault .. "/tada_tasklogs"
+local logsDir = vault .. "/00 Logs/tasklogs"
 vim.fn.mkdir(logsDir, "p")
 
 local function write(rel, lines)
@@ -38,7 +38,7 @@ local notePath = write("cal.md", {
 	"- Example only @meet(2030-03-05 11:00)",
 	"```",
 })
-write("tada_tasklogs/abc123-x.md", { "- noted @meet(2030-03-05 12:00)" })
+write("00 Logs/tasklogs/abc123-x.md", { "- noted @meet(2030-03-05 12:00)" })
 
 config.initConfig({ agendaFiles = { vault }, taskLogsDir = logsDir, dueSoonDays = 10 })
 

@@ -211,8 +211,20 @@ appointment is something that happens, not something to finish.
 ## Task Logs (Event History)
 
 A task's history lives in its own file,
-`<taskLogsDir>/<id>-<slug>.md`. The source file lists its logged tasks
-in a section at the bottom:
+`<taskLogsDir>/<id>-<slug>.md`. `taskLogsDir` defaults to
+`00 Logs/tasklogs/` in the vault (the directory of the first
+`agendaFiles` entry, or that file's directory if it is a file) and can be
+overridden in config.
+
+- `<id>` is the task's 6-character lowercase hex ID, the `^a3f7b2` at the
+  end of the task line, without the caret
+- `<slug>` is the task text, with its `#tags`, date markers and `^id`
+  removed, lowercased, with every run of non-alphanumeric
+  characters turned into one dash, trimmed of dashes at both ends and cut
+  to 60 characters. An empty slug gives `<id>.md`
+- Renaming a task does not rename its log file; `:TadaRenameTaskLog` does
+
+The source file lists its logged tasks in a section at the bottom:
 
 ``` md
 - [ ] Write proposal @do(2026-01-05 10:00+08) #work ^a3f7b2

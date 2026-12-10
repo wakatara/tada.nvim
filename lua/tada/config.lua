@@ -31,7 +31,7 @@ config.initConfig = function(opts)
 	-- External per-task log file location. Each task's logs live in
 	-- <taskLogsDir>/<id>-<slug>.md, referenced from source files via wikilink
 	-- in the ::: Tada Logs section: ^<id>: [[<id>-<slug>]]
-	-- Default: tada_tasklogs/ inside the dir of agendaFiles[1] (or its parent
+	-- Default: "00 Logs/tasklogs/" inside the dir of agendaFiles[1] (or its parent
 	-- if agendaFiles[1] is a file itself).
 	if opts.taskLogsDir then
 		config.config.taskLogsDir = opts.taskLogsDir
@@ -45,7 +45,7 @@ config.initConfig = function(opts)
 		else
 			baseDir = vim.fn.fnamemodify(firstAgenda, ":h")
 		end
-		config.config.taskLogsDir = baseDir .. "/tada_tasklogs"
+		config.config.taskLogsDir = baseDir .. "/00 Logs/tasklogs"
 	end
 
 	-- Calendar events file (calendar.txt format)

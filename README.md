@@ -81,8 +81,8 @@ its external log file.
     inboxFile = "~/Documents/tk/inbox.md",
 
     -- External per-task log files location
-    -- Default: <dir-of-agendaFiles[1]>/tada_tasklogs
-    -- taskLogsDir = "~/Documents/tk/tada_tasklogs",
+    -- Default: <dir-of-agendaFiles[1]>/00 Logs/tasklogs
+    -- taskLogsDir = "~/Documents/tk/00 Logs/tasklogs",
 
     -- Agenda view tuning
     agendaViewPageItems = 10,
@@ -129,7 +129,7 @@ wikilink in the `::: Tada Logs` section at the bottom:
 ^a3f7b2: [[a3f7b2-write-the-doc]]
 ```
 
-**External log file** (`~/Documents/tk/tada_tasklogs/a3f7b2-write-the-doc.md`):
+**External log file** (`~/Documents/tk/00 Logs/tasklogs/a3f7b2-write-the-doc.md`):
 
 ```markdown
 # Logs: Write the doc
